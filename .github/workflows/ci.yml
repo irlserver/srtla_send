@@ -99,7 +99,9 @@ jobs:
   # turns a missing dependency into a failure instead of a green skip.
   netns:
     name: Netns integration (Linux)
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    # Stays on a GitHub-hosted runner: the Blacksmith kernel ships no sch_netem
+    # module and has no linux-modules-extra package to install it from.
+    runs-on: ubuntu-latest
     # A hung namespace process must not hold a runner for the 6 h default.
     timeout-minutes: 30
     # Remove once the job has been green on main for two weeks.
