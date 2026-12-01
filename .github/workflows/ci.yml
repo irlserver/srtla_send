@@ -24,7 +24,7 @@ env:
 jobs:
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v7
 
@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [blacksmith-4vcpu-ubuntu-2604, blacksmith-4vcpu-windows-2025, blacksmith-6vcpu-macos-26]
     steps:
       - uses: actions/checkout@v7
 
@@ -99,7 +99,7 @@ jobs:
   # turns a missing dependency into a failure instead of a green skip.
   netns:
     name: Netns integration (Linux)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     # A hung namespace process must not hold a runner for the 6 h default.
     timeout-minutes: 30
     # Remove once the job has been green on main for two weeks.
@@ -185,7 +185,7 @@ jobs:
 
   msrv:
     name: MSRV
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v7
 
@@ -203,7 +203,7 @@ jobs:
 
   beta:
     name: Test (Rust beta)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v7
 
@@ -223,7 +223,7 @@ jobs:
   # The `batch_recv` filter scopes the run to that module's pure tests.
   miri:
     name: Miri (batch_recv unsafe pointer logic)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v7
 
@@ -237,7 +237,7 @@ jobs:
   # cargo-audit, so it replaces it, and it honors the ignores in deny.toml.
   supply-chain:
     name: Supply chain
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
       - uses: actions/checkout@v7
 
