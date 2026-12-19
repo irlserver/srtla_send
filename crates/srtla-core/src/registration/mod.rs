@@ -203,6 +203,38 @@ impl SrtlaRegistrationManager {
         pkt
     }
 
+    /// REG2 for uplinks a reload just added to an already-registered bond.
+    ///
+    /// The REG2 broadcast only follows the REG2 answer to a REG1, so an uplink
+    /// added once the group exists has nothing registering it: it sits idle
+    /// until housekeeping times out its initial registration and the recovery
+    /// path re-sends REG2, several seconds after the reload. Here the group's
+    /// full id is already known, so the new uplinks can register at once.
+    ///
+    /// Arms each added uplink's one-shot REG3 grant and returns the packet for
+    /// the shell to send on them. `None` while the group is still forming (no
+    /// registered uplink, a REG1 in flight or a broadcast queued): the regular
+    /// flow then covers every uplink, the added ones included.
+    pub fn reg2_for_added_uplinks(&mut self, added: &[u64]) -> Option<[u8; SRTLA_TYPE_REG2_LEN]> {
+        if added.is_empty()
+            || self.active_connections == 0
+            || self.pending_reg2_conn.is_some()
+            || self.broadcast_reg2_pending
+        {
+            return None;
+        }
+        for &conn_id in added {
+            self.arm_reg3_grant(conn_id);
+        }
+        let pkt = RegPacket::reg2(&self.srtla_id);
+        info!(
+            "REG2 → {} uplink(s) added by reload ({} bytes)",
+            added.len(),
+            pkt.len()
+        );
+        Some(pkt)
+    }
+
     pub fn process_registration_packet(
         &mut self,
         conn_id: u64,
@@ -648,5 +680,50 @@ mod tests {
         assert_eq!(reg.pending_timeout_at_ms, 0);
         assert!(!reg.awaiting_reg3.contains(&7));
         assert!(reg.awaiting_reg3.contains(&8));
+    }
+
+    #[test]
+    fn added_uplinks_get_reg2_only_once_the_group_exists() {
+        let mut reg = SrtlaRegistrationManager::new();
+        assert!(
+            reg.reg2_for_added_uplinks(&[5]).is_none(),
+            "no registered uplink yet: the REG1/REG2 broadcast flow covers it"
+        );
+
+        reg.active_connections = 1;
+        let _ = reg.build_reg1_for(1, 1_000);
+        assert!(
+            reg.reg2_for_added_uplinks(&[5]).is_none(),
+            "a REG1 in flight: its REG2 broadcast will include the new uplink"
+        );
+
+        reg.pending_reg2_conn = None;
+        reg.broadcast_reg2_pending = true;
+        assert!(reg.reg2_for_added_uplinks(&[5]).is_none());
+
+        reg.broadcast_reg2_pending = false;
+        assert!(reg.reg2_for_added_uplinks(&[]).is_none());
+        let pkt = reg
+            .reg2_for_added_uplinks(&[5, 6])
+            .expect("registered bond: REG2 at once");
+        assert_eq!(pkt, RegPacket::reg2(&reg.srtla_id));
+        assert!(reg.awaiting_reg3.contains(&5) && reg.awaiting_reg3.contains(&6));
+    }
+
+    #[test]
+    fn reg3_after_an_added_uplink_reg2_is_accepted_once() {
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.active_connections = 1;
+        assert!(reg.reg2_for_added_uplinks(&[5]).is_some());
+
+        let reg3 = SRTLA_TYPE_REG3.to_be_bytes();
+        assert!(matches!(
+            reg.process_registration_packet(5, &reg3, 2_000),
+            Some(RegistrationEvent::Reg3)
+        ));
+        assert!(
+            reg.process_registration_packet(5, &reg3, 2_001).is_none(),
+            "the grant is one-shot"
+        );
     }
 }
