@@ -110,7 +110,20 @@ pub async fn apply_connection_changes(
         )
         .await;
         let added_count = new_connections.len();
+        let added_ids: SmallVec<u64, 4> = new_connections.iter().map(|c| c.conn_id).collect();
         connections.append(&mut new_connections);
+
+        // Into a registered bond, register the new uplinks now instead of
+        // leaving them to the initial-registration timeout.
+        if let Some(pkt) = reg.reg2_for_added_uplinks(&added_ids) {
+            for conn_id in &added_ids {
+                if let Some(io) = conn_io.get(conn_id)
+                    && let Err(e) = io.socket.send(&pkt).await
+                {
+                    warn!("failed to send REG2 to added uplink {conn_id:x}: {e:?}");
+                }
+            }
+        }
 
         if added_count > 0 {
             info!("added {} new connections", added_count);
@@ -417,6 +430,9 @@ fn spawn_receiver_dns_drift_check(receiver_host: &str, cached: SocketAddr, now: 
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use srtla_protocol::RegPacket;
 
     use super::*;
 
@@ -514,6 +530,23 @@ mod tests {
         new_ips: &[IpAddr],
         resolver: &dyn ReceiverResolver,
     ) {
+        reload_with(
+            connections,
+            conn_io,
+            new_ips,
+            resolver,
+            &mut SrtlaRegistrationManager::new(),
+        )
+        .await;
+    }
+
+    async fn reload_with(
+        connections: &mut SmallVec<SrtlaConnection, 4>,
+        conn_io: &mut ConnIoMap,
+        new_ips: &[IpAddr],
+        resolver: &dyn ReceiverResolver,
+        reg: &mut SrtlaRegistrationManager,
+    ) {
         use crate::net::SourceIpBinder;
 
         let binder: Arc<dyn UplinkBinder> = Arc::new(SourceIpBinder);
@@ -528,9 +561,82 @@ mod tests {
             &mut SequenceTracker::new(),
             &binder,
             resolver,
-            &mut SrtlaRegistrationManager::new(),
+            reg,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn reload_registers_an_uplink_added_to_a_registered_bond_at_once() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut connections, mut conn_io) = pinned_bond().await;
+        for conn in connections.iter_mut() {
+            conn_io.get_mut(&conn.conn_id).unwrap().remote = receiver.local_addr().unwrap();
+        }
+        connections[0].connected = true;
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.update_active_connections(&connections);
+        let added: IpAddr = "127.0.0.1".parse().unwrap();
+        let new_ips = [connections[0].local_ip, connections[1].local_ip, added];
+        let resolver = crate::net::StubResolver::new(vec![]);
+
+        reload_with(
+            &mut connections,
+            &mut conn_io,
+            &new_ips,
+            &*resolver,
+            &mut reg,
+        )
+        .await;
+
+        let added_id = connections
+            .iter()
+            .find(|c| c.local_ip == added)
+            .unwrap()
+            .conn_id;
+        assert!(reg.is_awaiting_reg3(added_id));
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buf))
+            .await
+            .expect("REG2 sent right after the reload, not on a later timeout")
+            .unwrap();
+        assert_eq!(&buf[..n], &RegPacket::reg2(reg.srtla_id())[..]);
+    }
+
+    #[tokio::test]
+    async fn reload_into_a_forming_bond_leaves_registration_to_the_broadcast() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut connections, mut conn_io) = pinned_bond().await;
+        for conn in connections.iter_mut() {
+            conn_io.get_mut(&conn.conn_id).unwrap().remote = receiver.local_addr().unwrap();
+        }
+        let mut reg = SrtlaRegistrationManager::new();
+        let added: IpAddr = "127.0.0.1".parse().unwrap();
+        let new_ips = [connections[0].local_ip, connections[1].local_ip, added];
+        let resolver = crate::net::StubResolver::new(vec![]);
+
+        reload_with(
+            &mut connections,
+            &mut conn_io,
+            &new_ips,
+            &*resolver,
+            &mut reg,
+        )
+        .await;
+
+        let added_id = connections
+            .iter()
+            .find(|c| c.local_ip == added)
+            .unwrap()
+            .conn_id;
+        assert!(!reg.is_awaiting_reg3(added_id));
+        let mut buf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), receiver.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "nothing sent before the group exists"
+        );
     }
 
     fn remote_via(
