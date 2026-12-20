@@ -917,6 +917,16 @@ impl SrtlaConnection {
         true
     }
 
+    /// Between slow socket rebuilds: whether to re-send the registration on the
+    /// existing socket on this tick (and record it). See `ReconnectionState::should_probe`.
+    pub fn try_begin_probe(&mut self, now_ms: u64) -> bool {
+        if !self.reconnection.should_probe(now_ms) {
+            return false;
+        }
+        self.reconnection.record_probe(now_ms);
+        true
+    }
+
     /// Reset the initial-registration startup grace window from `now_ms`.
     pub fn reset_startup_grace(&mut self, now_ms: u64) {
         self.reconnection.reset_startup_grace(now_ms);

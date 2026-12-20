@@ -14,6 +14,11 @@ const FAST_RETRY_DELAY_MS: u64 = 1000;
 /// after the fast attempts gets 5 s per try. A recovering modem with a
 /// multi-second RTT can then answer in time.
 const SLOW_RETRY_DELAY_MS: u64 = 5000;
+/// Between those slow rebuilds the registration is re-sent on the existing
+/// socket at the fast cadence ("probe"): a link that comes back answers within
+/// about a second instead of waiting up to 5 s for the next rebuild, and a late
+/// answer to an earlier probe still arrives on the same socket.
+const PROBE_DELAY_MS: u64 = FAST_RETRY_DELAY_MS;
 
 /// Housekeeping checks for a retry once per 1 s tick (`HOUSEKEEPING_INTERVAL_MS`
 /// in the sender), but each attempt is stamped with the time its tick was
@@ -33,6 +38,8 @@ pub struct ReconnectionState {
     pub reconnect_failure_count: u32,
     pub connection_established_ms: u64,
     pub startup_grace_deadline_ms: u64,
+    /// Last registration re-sent without a socket rebuild (see `PROBE_DELAY_MS`).
+    pub last_probe_ms: u64,
 }
 
 fn elapsed_reaches(now: u64, since: u64, delay_ms: u64) -> bool {
@@ -102,6 +109,22 @@ impl ReconnectionState {
         }
 
         elapsed_reaches(now, self.last_reconnect_attempt_ms, self.retry_delay())
+    }
+
+    /// Whether a timed-out, previously established link that is between slow
+    /// socket rebuilds should re-send its registration on the existing socket now.
+    pub fn should_probe(&self, now: u64) -> bool {
+        self.connection_established_ms != 0
+            && self.reconnect_failure_count >= FAST_RETRY_ATTEMPTS
+            && elapsed_reaches(
+                now,
+                self.last_reconnect_attempt_ms.max(self.last_probe_ms),
+                PROBE_DELAY_MS,
+            )
+    }
+
+    pub fn record_probe(&mut self, now: u64) {
+        self.last_probe_ms = now;
     }
 
     pub fn record_attempt(&mut self, label: &str, now: u64) {
@@ -222,5 +245,44 @@ mod tests {
         state.record_attempt("test", 10_001);
         assert_eq!(state.reconnect_failure_count, 0);
         assert!(state.should_attempt_reconnect(11_000));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// An established link that stays down: fast rebuilds first, then a rebuild every 5 s with
+    /// a registration probe on the existing socket every second in between.
+    #[test]
+    fn probes_every_second_between_slow_rebuilds() {
+        let mut r = ReconnectionState::default();
+        r.mark_established("l", 1);
+        let mut t = 10_000;
+        for _ in 0..FAST_RETRY_ATTEMPTS {
+            assert!(r.should_attempt_reconnect(t));
+            assert!(!r.should_probe(t), "no probes during the fast rebuilds");
+            r.record_attempt("l", t);
+            t += FAST_RETRY_DELAY_MS;
+        }
+        // slow phase: the next rebuild is 5 s after the last one, probes fill the gap
+        let rebuilt_at = t - FAST_RETRY_DELAY_MS;
+        let mut probes = 0;
+        for now in (rebuilt_at + 1000..rebuilt_at + SLOW_RETRY_DELAY_MS).step_by(1000) {
+            assert!(!r.should_attempt_reconnect(now));
+            assert!(r.should_probe(now), "probe due at +{} ms", now - rebuilt_at);
+            r.record_probe(now);
+            assert!(!r.should_probe(now + 100), "at most one probe per second");
+            probes += 1;
+        }
+        assert_eq!(probes, 4);
+        assert!(r.should_attempt_reconnect(rebuilt_at + SLOW_RETRY_DELAY_MS));
+    }
+
+    #[test]
+    fn no_probe_before_the_link_was_ever_established() {
+        let mut r = ReconnectionState::default();
+        r.reconnect_failure_count = FAST_RETRY_ATTEMPTS;
+        assert!(!r.should_probe(100_000));
     }
 }
