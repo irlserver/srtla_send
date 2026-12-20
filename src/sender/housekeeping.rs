@@ -113,15 +113,13 @@ pub async fn handle_housekeeping(
             } else if conn.try_begin_probe(current_ms) {
                 // Between slow rebuilds: re-send the registration on the existing
                 // socket, so a link that is back registers within ~1 s.
+                // Only REG2, and only while no handshake is pending: re-sending REG1
+                // would push the shared REG2 deadline out every second, so a pending
+                // handshake on a link that stays dead would never time out and no
+                // other link could take over.
                 let label = conn.label.clone();
-                let pkt = match reg.pending_reg2_conn() {
-                    Some(id) if id == conn.conn_id => {
-                        Some(reg.build_reg1_for(conn.conn_id, current_ms).to_vec())
-                    }
-                    Some(_) => None,
-                    None => Some(reg.build_reg2(conn.conn_id).to_vec()),
-                };
-                if let Some(pkt) = pkt {
+                if reg.pending_reg2_conn().is_none() {
+                    let pkt = reg.build_reg2(conn.conn_id);
                     debug!("{} still timed out; probing with a registration", label);
                     if let Some(io) = conn_io.get(&conn.conn_id)
                         && let Err(e) = io.socket.send(&pkt).await
