@@ -246,12 +246,25 @@ impl BatchSender {
     /// Forget the refused packets for which `is_delivered` holds. A link that takes
     /// packets again must not start with a burst that other links have replaced.
     pub fn discard_refused(&mut self, is_delivered: impl Fn(u32) -> bool) {
+        if self.refused == 0 {
+            return;
+        }
         let mut refused = self.refused;
-        self.entries.retain(|entry| {
+        let mut end = 0;
+        self.entries.retain_mut(|entry| {
             let was_refused = refused > 0;
             refused = refused.saturating_sub(1);
-            !(was_refused && entry.seq.is_some_and(&is_delivered))
+            if was_refused && entry.seq.is_some_and(&is_delivered) {
+                return false;
+            }
+            // Close the gap, or the bytes pile up while the socket takes nothing.
+            let start = entry.offset as usize;
+            self.buf.copy_within(start..start + entry.len as usize, end);
+            entry.offset = end as u32;
+            end += entry.len as usize;
+            true
         });
+        self.buf.truncate(end);
     }
 
     /// Record a flush at `now_ms` that sent the oldest `sent` packets. The rest
@@ -432,5 +445,20 @@ mod tests {
             assert!(!sender.queue_packet(&data, Some(i as u32), 0));
         }
         assert!(sender.queue_packet(&data, Some(31), 0));
+    }
+
+    #[test]
+    fn discarded_packets_free_their_bytes() {
+        let mut sender = BatchSender::new();
+        sender.queue_packet(b"control", None, 0);
+        sender.queue_packet(b"one", Some(1), 0);
+        sender.queue_packet(b"two", Some(2), 0);
+        sender.finish_flush(0, 0);
+
+        sender.discard_refused(|seq| seq == 1);
+
+        assert_eq!(sender.buf, b"controltwo");
+        let left: Vec<_> = sender.iter().map(|(data, seq, _)| (data, seq)).collect();
+        assert_eq!(left, [(&b"control"[..], None), (&b"two"[..], Some(2))]);
     }
 }
