@@ -202,7 +202,6 @@ pub async fn run_sender_with_config(
     // past the all-failed window, and only then to follow the receiver hostname
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
-    let receiver_resolver = crate::net::DnsResolver;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -453,7 +452,7 @@ pub async fn run_sender_with_config(
                         &mut last_selected_idx,
                         &mut seq_tracker,
                         &binder,
-                        &receiver_resolver,
+                        &crate::net::DnsResolver,
                         &mut reg,
                     )
                     .await;
