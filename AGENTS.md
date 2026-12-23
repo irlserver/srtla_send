@@ -382,6 +382,12 @@ uplink to the new address together and re-register from scratch.
   GeoDNS and round-robin must not cause thrash. (3) At most one attempt per
   `REHOME_MIN_INTERVAL_MS` (60s), process-wide; the limit covers the DNS probe
   too, since housekeeping ticks every second.
+- **An address that has never answered gives way to the next one.** The rules above
+  protect an address that works from a short outage. A dead address that DNS lists
+  first has nothing to protect, and without this a bond that starts on it never
+  connects. While the receiver has not answered since the start or the last re-home
+  (`SrtlaRegistrationManager::receiver_answered`), the whole bond moves to the next
+  listed address of its family, about every 10 s. One answer of any kind ends that.
 - **Per-family pick.** Every uplink dials the first answer in its own address
   family (`net::select_remote_for_source`); an IPv4-mapped IPv6 source counts
   as IPv4 and gets an IPv4 socket. Startup resolves the receiver once

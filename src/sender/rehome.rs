@@ -31,6 +31,11 @@
 //! 3. The per-process rate limit allows it: at most one probe+re-home attempt
 //!    per [`REHOME_MIN_INTERVAL_MS`].
 //!
+//! Condition 2 protects an address that works from a short outage. An address
+//! that has never answered has nothing to protect: DNS may list a dead one first.
+//! The bond then moves on to the next address in the answer, and tries again
+//! every [`UNANSWERED_INTERVAL_MS`].
+//!
 //! Nothing about the wire changes: the move is the standard registration flow, indistinguishable to the C reference receiver,
 //! BELABOX, or irlserver `srtla_rec` from a sender that just started.
 //!
@@ -67,6 +72,11 @@ use crate::net::{DnsResolver, ReceiverResolver, ResolvedAddrs, select_remote_for
 /// the outage lasts.
 pub const REHOME_MIN_INTERVAL_MS: u64 = 60_000;
 
+/// The same limit while the receiver has never answered. With several addresses
+/// this is about how long each one gets, and a bond that starts without coverage
+/// must not stay on a dead one for a minute after coverage returns.
+const UNANSWERED_INTERVAL_MS: u64 = 10_000;
+
 /// Trigger-policy state for whole-bond re-home: the opt-out switch, the rate
 /// limit, and the resolver seam.
 pub struct RehomeGate {
@@ -93,12 +103,12 @@ impl RehomeGate {
 
     /// Claim this tick's probe slot, or report that the rate limit (or the
     /// opt-out) forbids one. Pure aside from the stamp it records.
-    fn claim_probe(&mut self, now: u64) -> bool {
+    fn claim_probe(&mut self, now: u64, min_interval_ms: u64) -> bool {
         if !self.enabled {
             return false;
         }
         if let Some(last) = self.last_probe_ms
-            && now.saturating_sub(last) < REHOME_MIN_INTERVAL_MS
+            && now.saturating_sub(last) < min_interval_ms
         {
             return false;
         }
@@ -135,7 +145,13 @@ impl RehomeGate {
             return false;
         };
 
-        if !self.claim_probe(now) {
+        let answered = reg.receiver_answered();
+        let min_interval_ms = if answered {
+            REHOME_MIN_INTERVAL_MS
+        } else {
+            UNANSWERED_INTERVAL_MS
+        };
+        if !self.claim_probe(now, min_interval_ms) {
             return false;
         }
 
@@ -147,13 +163,17 @@ impl RehomeGate {
             return false;
         };
 
-        if !receiver_moved(&current, &fresh) {
+        let (reason, fresh) = if receiver_moved(&current, &fresh) {
+            ("no longer resolves to", fresh)
+        } else if !answered && let Some(next) = next_addresses(&current, &fresh) {
+            ("has never answered at", next)
+        } else {
             debug!(
                 "bond down for {dead_for_ms}ms but {receiver_host} still resolves to it; not \
                  re-homing, normal reconnects continue"
             );
             return false;
-        }
+        };
 
         let answers: SmallVec<String, 4> = fresh.iter().map(ToString::to_string).collect();
         // An answer that no uplink can reach is not somewhere to move. Migrating
@@ -170,9 +190,9 @@ impl RehomeGate {
             return false;
         }
         warn!(
-            "re-homing the whole bond: {receiver_host} no longer resolves to {pinned} and every \
-             uplink has been down for {dead_for_ms}ms; moving {} uplink(s) to [{}] and \
-             re-registering from scratch",
+            "re-homing the whole bond: {receiver_host} {reason} {pinned} and every uplink has \
+             been down for {dead_for_ms}ms; moving {} uplink(s) to [{}] and re-registering from \
+             scratch",
             connections.len(),
             answers.join(", ")
         );
@@ -190,6 +210,23 @@ impl RehomeGate {
         self.rehomes = self.rehomes.saturating_add(1);
         true
     }
+}
+
+/// For each address in `current`, the one after it among the `fresh` answers of its
+/// family, starting over at the end. `None` if there is no other address to try.
+fn next_addresses(current: &[SocketAddr], fresh: &[SocketAddr]) -> Option<ResolvedAddrs> {
+    let next = |pinned: &SocketAddr| {
+        let mut family = ResolvedAddrs::new();
+        for addr in fresh {
+            if addr.is_ipv4() == pinned.is_ipv4() && !family.contains(addr) {
+                family.push(*addr);
+            }
+        }
+        let after = family.iter().position(|a| a == pinned).map_or(0, |i| i + 1);
+        *family.iter().cycle().nth(after).unwrap_or(pinned)
+    };
+    let next: ResolvedAddrs = current.iter().map(next).collect();
+    (next[..] != *current).then_some(next)
 }
 
 #[cfg(any(test, feature = "test-internals"))]
@@ -338,6 +375,12 @@ mod tests {
             }
         }
 
+        fn receiver_answers(&mut self) {
+            let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+            let uplink = self.connections[0].conn_id;
+            self.reg.process_registration_packet(uplink, &ngp, 0);
+        }
+
         fn remotes(&self) -> Vec<SocketAddr> {
             let mut remotes: Vec<SocketAddr> = self
                 .connections
@@ -348,6 +391,50 @@ mod tests {
             remotes.dedup();
             remotes
         }
+    }
+
+    #[test]
+    fn next_addresses_go_round_within_each_family() {
+        let list = [addr(1), v6(6000), addr(1), addr(2), addr(3)];
+        for (from, to) in [(1, 2), (2, 3), (3, 1), (9, 1)] {
+            assert_eq!(
+                next_addresses(&[addr(from)], &list).as_deref(),
+                Some(&[addr(to)][..])
+            );
+        }
+        assert_eq!(
+            next_addresses(&[v6(6000), addr(2)], &list).as_deref(),
+            Some(&[v6(6000), addr(3)][..]),
+            "a family with one address keeps it"
+        );
+        assert_eq!(next_addresses(&[addr(1)], &[addr(1), v6(6000)]), None);
+        assert_eq!(next_addresses(&[addr(1)], &[]), None);
+    }
+
+    #[tokio::test]
+    async fn an_address_that_never_answers_gives_way_to_the_next() {
+        let list = || Some(vec![addr(1), addr(2)]);
+        let mut bond = Bond::new(addr(1)).await;
+        let resolver = StubResolver::new(vec![list(), list(), list()]);
+        let mut gate = RehomeGate::with_resolver(true, resolver.clone());
+
+        let t0 = now_ms();
+        assert!(run_try_rehome(&mut bond, &mut gate, t0).await);
+        assert_eq!(bond.remotes(), vec![addr(2)], "every uplink moved together");
+        assert!(!run_try_rehome(&mut bond, &mut gate, t0 + 1_000).await);
+        assert_eq!(resolver.calls(), 1);
+
+        // This one does not answer either.
+        let t1 = t0 + UNANSWERED_INTERVAL_MS;
+        assert!(run_try_rehome(&mut bond, &mut gate, t1).await);
+        assert_eq!(bond.remotes(), vec![addr(1)]);
+
+        // This one does, so an outage no longer moves the bond.
+        bond.receiver_answers();
+        let t2 = t1 + REHOME_MIN_INTERVAL_MS;
+        assert!(!run_try_rehome(&mut bond, &mut gate, t2).await);
+        assert_eq!(resolver.calls(), 3);
+        assert_eq!(bond.remotes(), vec![addr(1)]);
     }
 
     async fn run_try_rehome(bond: &mut Bond, gate: &mut RehomeGate, now: u64) -> bool {
@@ -386,20 +473,20 @@ mod tests {
     fn probe_slot_is_rate_limited_and_respects_the_opt_out() {
         let mut gate = RehomeGate::new(true);
         assert!(
-            gate.claim_probe(1_000),
+            gate.claim_probe(1_000, REHOME_MIN_INTERVAL_MS),
             "the first dead bond probes at once"
         );
         assert!(
-            !gate.claim_probe(1_000 + REHOME_MIN_INTERVAL_MS - 1),
+            !gate.claim_probe(1_000 + REHOME_MIN_INTERVAL_MS - 1, REHOME_MIN_INTERVAL_MS),
             "a second attempt inside the window must be refused"
         );
         assert!(
-            gate.claim_probe(1_000 + REHOME_MIN_INTERVAL_MS),
+            gate.claim_probe(1_000 + REHOME_MIN_INTERVAL_MS, REHOME_MIN_INTERVAL_MS),
             "the slot is due again once the window has passed"
         );
 
         let mut off = RehomeGate::new(false);
-        assert!(!off.claim_probe(1_000), "--no-rehome must never probe");
+        assert!(!off.claim_probe(1_000, 0), "--no-rehome must never probe");
     }
 
     #[tokio::test]
@@ -419,6 +506,7 @@ mod tests {
     async fn unchanged_dns_does_not_re_home() {
         let old = addr(1);
         let mut bond = Bond::new(old).await;
+        bond.receiver_answers();
         // A reordered multi-A answer that still lists our address.
         let resolver = StubResolver::new(vec![Some(vec![addr(7), old])]);
         let mut gate = RehomeGate::with_resolver(true, resolver.clone());

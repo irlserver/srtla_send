@@ -201,6 +201,12 @@ impl SrtlaRegistrationManager {
         }
     }
 
+    /// Whether the receiver has answered any registration since the start, or
+    /// since the last [`Self::reset_for_rehome`].
+    pub fn receiver_answered(&self) -> bool {
+        self.receiver_answered
+    }
+
     /// Whether an answer to `conn_id`'s REG1, or to its REG2 with a new id, may
     /// still be on its way. A new socket would throw it away.
     ///
