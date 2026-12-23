@@ -1,0 +1,21 @@
+crates/srtla-core/src/selection/link_cc.rs
+  s_1d7961979ad16d::t_821aa4e67ab49b 4-6,32,46,50-52,103-105,708-709,723-725,731-733,958,1119-1120
+src/metrics.rs
+  s_1d7961979ad16d::t_ead190b94a53af 293
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "db664681dabbc9e82ee17609a1c2399ddf2732d6",
+  "prompts": {},
+  "sessions": {
+    "s_1d7961979ad16d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_1d7961979ad16d",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
