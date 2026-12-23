@@ -1,3 +1,4 @@
+use srtla_protocol::IDLE_TIME;
 use tracing::{debug, info};
 
 use super::STARTUP_GRACE_MS;
@@ -20,6 +21,20 @@ const SLOW_RETRY_DELAY_MS: u64 = 5000;
 /// answer to an earlier probe still arrives on the same socket.
 const PROBE_DELAY_MS: u64 = FAST_RETRY_DELAY_MS;
 
+/// Shortest silence after which a registered link re-sends its registration on
+/// the socket it has ("refresh"). A healthy link hears at least a keepalive echo
+/// every second, so this is one keepalive period plus half a period of jitter.
+///
+/// It has to fire well before the connection timeout. When a carrier NAT gives
+/// every uplink a new outside address at once, the receiver drops everything
+/// from addresses it does not know and the bond goes silent, although every
+/// path still works. The connection timeout alone brings the links back after
+/// 5 to 6 s, and SRT has ended the session after 5 s.
+const REFRESH_SILENCE_MS: u64 = IDLE_TIME * 1000 + 500;
+/// Round trips on top of the keepalive period that an echo may take on a slow
+/// link before its absence counts as silence.
+const REFRESH_SILENCE_RTT_MULT: u64 = 2;
+
 /// Housekeeping checks for a retry once per 1 s tick (`HOUSEKEEPING_INTERVAL_MS`
 /// in the sender), but each attempt is stamped with the time its tick was
 /// serviced. When one tick is serviced a few ms later than the next, a strict
@@ -38,7 +53,8 @@ pub struct ReconnectionState {
     pub reconnect_failure_count: u32,
     pub connection_established_ms: u64,
     pub startup_grace_deadline_ms: u64,
-    /// Last registration re-sent without a socket rebuild (see `PROBE_DELAY_MS`).
+    /// Last registration re-sent without a socket rebuild (see `PROBE_DELAY_MS`
+    /// and `REFRESH_SILENCE_MS`).
     pub last_probe_ms: u64,
 }
 
@@ -121,6 +137,16 @@ impl ReconnectionState {
                 self.last_reconnect_attempt_ms.max(self.last_probe_ms),
                 PROBE_DELAY_MS,
             )
+    }
+
+    /// Whether a registered link that last heard from the receiver at
+    /// `last_received_ms` should re-send its registration on the existing socket
+    /// now. The caller checks that the link is registered and not timed out.
+    pub fn should_refresh(&self, now: u64, last_received_ms: u64, srtt_ms: f64) -> bool {
+        let echo_wait_ms = (srtt_ms.max(0.0) as u64).saturating_mul(REFRESH_SILENCE_RTT_MULT);
+        let silence_ms = REFRESH_SILENCE_MS.max(IDLE_TIME * 1000 + echo_wait_ms);
+        now.saturating_sub(last_received_ms) >= silence_ms
+            && elapsed_reaches(now, self.last_probe_ms, PROBE_DELAY_MS)
     }
 
     pub fn record_probe(&mut self, now: u64) {
@@ -280,9 +306,33 @@ mod probe_tests {
     }
 
     #[test]
-    fn no_probe_before_the_link_was_ever_established() {
+    fn refreshes_a_silent_link_every_second_and_before_srt_gives_up() {
         let mut r = ReconnectionState::default();
-        r.reconnect_failure_count = FAST_RETRY_ATTEMPTS;
+        let heard = 100_000;
+        assert!(!r.should_refresh(heard + 1_499, heard, 50.0));
+        let mut refreshes = Vec::new();
+        for now in (heard + 700..heard + 5_000).step_by(1000) {
+            if r.should_refresh(now, heard, 50.0) {
+                r.record_probe(now);
+                refreshes.push(now - heard);
+            }
+        }
+        assert_eq!(refreshes, vec![1_700, 2_700, 3_700, 4_700]);
+    }
+
+    #[test]
+    fn a_slow_link_gets_time_for_its_keepalive_echo() {
+        let r = ReconnectionState::default();
+        assert!(!r.should_refresh(102_500, 100_000, 800.0));
+        assert!(r.should_refresh(102_600, 100_000, 800.0));
+    }
+
+    #[test]
+    fn no_probe_before_the_link_was_ever_established() {
+        let r = ReconnectionState {
+            reconnect_failure_count: FAST_RETRY_ATTEMPTS,
+            ..Default::default()
+        };
         assert!(!r.should_probe(100_000));
     }
 }

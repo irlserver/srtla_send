@@ -84,4 +84,52 @@ mod tests {
         deliver(conn, &srt_ack()).await;
         assert!(conn.last_received.unwrap() >= now_ms().saturating_sub(10));
     }
+
+    async fn registered_link(now: u64) -> srtla_core::connection::SrtlaConnection {
+        let mut conn = create_test_connections(1).await.remove(0);
+        conn.connected = true;
+        conn.reconnection.connection_established_ms = 1;
+        conn.last_received = Some(now);
+        conn
+    }
+
+    #[tokio::test]
+    async fn only_a_silent_registered_link_refreshes_its_registration() {
+        let t0 = 100_000;
+        let mut conn = registered_link(t0).await;
+        assert!(!conn.try_begin_refresh(t0 + 1_000), "an echo is still due");
+        assert!(conn.try_begin_refresh(t0 + 2_000));
+        assert!(!conn.try_begin_refresh(t0 + 2_100), "once per second");
+        assert!(conn.try_begin_refresh(t0 + 3_000));
+
+        assert!(conn.is_timed_out(t0 + 5_000));
+        assert!(
+            !conn.try_begin_refresh(t0 + 5_000),
+            "a timed-out link reconnects instead"
+        );
+
+        let mut recovering = recovering_link().await;
+        assert!(!recovering.try_begin_refresh(now_ms() + 2_000));
+    }
+
+    /// The REG3 for an in-place refresh arrives on a link that carries traffic.
+    /// Treating it as a first registration would drop the packets in flight.
+    #[tokio::test]
+    async fn a_refreshed_registration_keeps_the_state_of_the_link() {
+        let t0 = 100_000;
+        let mut conn = registered_link(t0).await;
+        for seq in 1..=5 {
+            conn.register_packet(seq, t0);
+        }
+        conn.window = 7_000;
+        conn.congestion.nak_count = 3;
+
+        conn.on_registered(t0 + 2_000);
+
+        assert_eq!(conn.last_received, Some(t0 + 2_000));
+        assert_eq!(conn.in_flight_packets, 5);
+        assert_eq!(conn.packet_log.len(), 5);
+        assert_eq!(conn.window, 7_000);
+        assert_eq!(conn.congestion.nak_count, 3);
+    }
 }

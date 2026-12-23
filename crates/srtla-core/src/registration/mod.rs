@@ -191,9 +191,11 @@ impl SrtlaRegistrationManager {
     /// Build a REG2 packet from the current SRTLA id and arm this uplink's
     /// one-shot REG3 grant. The caller transmits it on the uplink.
     ///
-    /// This is the per-uplink *reconnect* resend, so it arms unconditionally:
-    /// a link that reached this path has been reset (`connected == false`) and
-    /// must be able to complete a fresh handshake. Only the broadcast in
+    /// This is the per-uplink resend, so it arms unconditionally. A link that is
+    /// reconnecting has been reset (`connected == false`) and must be able to
+    /// complete a fresh handshake. A registered link that went silent refreshes
+    /// its registration in place, and its REG3 only counts as a sign of life
+    /// (see `SrtlaConnection::on_registered`). Only the broadcast in
     /// [`Self::reg_driver_pending_sends`] skips established links.
     pub fn build_reg2(&mut self, conn_id: u64) -> [u8; SRTLA_TYPE_REG2_LEN] {
         let pkt = RegPacket::reg2(&self.srtla_id);

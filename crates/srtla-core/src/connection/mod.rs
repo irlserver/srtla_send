@@ -927,13 +927,44 @@ impl SrtlaConnection {
         true
     }
 
+    /// Whether this registered link has been silent long enough to re-send its
+    /// registration on the existing socket on this tick (and record it). The
+    /// receiver may know the link under an address that a NAT has since changed,
+    /// and only a REG2 teaches it the new one. See
+    /// [`ReconnectionState::should_refresh`].
+    pub fn try_begin_refresh(&mut self, now_ms: u64) -> bool {
+        let Some(last_received) = self.last_received else {
+            return false;
+        };
+        if !self.connected
+            || self.is_timed_out(now_ms)
+            || !self
+                .reconnection
+                .should_refresh(now_ms, last_received, self.get_smooth_rtt_ms())
+        {
+            return false;
+        }
+        self.reconnection.record_probe(now_ms);
+        true
+    }
+
     /// Reset the initial-registration startup grace window from `now_ms`.
     pub fn reset_startup_grace(&mut self, now_ms: u64) {
         self.reconnection.reset_startup_grace(now_ms);
     }
 
     /// Transition this link into the registered state after REG3 arrives.
+    ///
+    /// A link that is registered already gets a REG3 when it re-sent its
+    /// registration in place ([`Self::try_begin_refresh`]). That only shows that
+    /// the receiver knows the link again: the packets in flight, the window and
+    /// the loss history still describe this path, so they stay.
     pub fn on_registered(&mut self, now_ms: u64) {
+        if self.connected {
+            debug!("{}: registration refreshed in place", self.label);
+            self.last_received = Some(now_ms);
+            return;
+        }
         self.clear_pre_registration_state(now_ms);
         self.connected = true;
         self.last_received = Some(now_ms);

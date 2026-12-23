@@ -133,6 +133,21 @@ pub async fn handle_housekeeping(
             continue;
         }
 
+        // A registered link that has gone silent may only have a new outside
+        // address, which the receiver does not answer until a REG2 names it.
+        // Sent before the keepalive, so that the echo proves the link right away.
+        // Not while a REG1 is unanswered: its answer changes the group id.
+        if reg.pending_reg2_conn().is_none() && conn.try_begin_refresh(current_ms) {
+            let label = conn.label.clone();
+            debug!("{label} is silent; re-sending its registration");
+            let pkt = reg.build_reg2(conn.conn_id);
+            if let Some(io) = conn_io.get(&conn.conn_id)
+                && let Err(e) = io.socket.send(&pkt).await
+            {
+                debug!("Failed to refresh {label}: {e:?}");
+            }
+        }
+
         if let Some(ka) = conn.housekeeping_tick(classic, current_ms)
             && let Some(io) = conn_io.get(&conn.conn_id)
         {

@@ -84,7 +84,8 @@ src/                     root crate srtla_send: the I/O shell and the binary
     status.rs            periodic status log
   tests/                 in-crate tests (#[cfg(test)])
 tests/                   integration tests: netns_*.rs (need root), parser_proptest.rs,
-                         srtla_wire_conformance.rs, signal_shutdown.rs, startup_bind_ordering.rs
+                         srtla_wire_conformance.rs, signal_shutdown.rs, startup_bind_ordering.rs,
+                         nat_rebind.rs
   common/                shared helpers for the integration tests
 crates/
   srtla-core/            sans-IO core: connection state, selection, registration, congestion
@@ -146,7 +147,7 @@ The workspace splits policy from I/O. `srtla-core` holds all scheduling and conn
 
 - `src/tests/*.rs`: in-crate tests, compiled only under `#[cfg(test)]`.
 - In-module `#[cfg(test)] mod tests` blocks in `crates/srtla-core` and `crates/srtla-protocol`.
-- `tests/*.rs`: integration tests. `signal_shutdown.rs`, `startup_bind_ordering.rs` and `netns_*.rs` spawn the built binary. `parser_proptest.rs` and `srtla_wire_conformance.rs` test `srtla-protocol` directly. `tests/netns_*.rs` need root, `ip`, `tc`, `ss`, `srtla_rec` and `srt-live-transmit` (the impairment tests also need `sch_netem`), and skip at runtime when any is missing.
+- `tests/*.rs`: integration tests. `signal_shutdown.rs`, `startup_bind_ordering.rs`, `nat_rebind.rs` and `netns_*.rs` spawn the built binary. `parser_proptest.rs` and `srtla_wire_conformance.rs` test `srtla-protocol` directly. `tests/netns_*.rs` need root, `ip`, `tc`, `ss`, `srtla_rec` and `srt-live-transmit` (the impairment tests also need `sch_netem`), and skip at runtime when any is missing.
 - The `test-internals` feature makes core fields `pub` for cross-crate tests through `#[cfg(feature = "test-internals")]` field pairs, for example `packet_log` on `SrtlaConnection`:
 
   ```rust
@@ -236,6 +237,25 @@ housekeeping sends for a timed-out link that has registered before.
 - **Half a tick of slack.** Attempts are stamped with the time their tick was
   serviced, so a strict `>= 1000` check misses by a few ms whenever one tick
   runs late. The retry then slips a whole tick.
+
+### In-place refresh of a silent registered link
+
+A registered link that has heard nothing for 1.5 s (longer on a slow link: one
+second plus two round trips) re-sends its REG2 on the socket it has, once per
+housekeeping tick, until it hears something or times out.
+
+- **Why before the timeout.** A carrier NAT can give a working link a new
+  outside address. Receivers drop everything from an address they do not know,
+  without an answer, until a REG2 names it. When all uplinks are affected at
+  once, waiting for the 5 s connection timeout always loses the SRT session,
+  because SRT gives up after 5 s of silence. The trigger must stay early enough
+  that a refresh or two fit in before that.
+- **Same socket.** A new socket would throw away answers still on their way, and
+  would take up another of the receiver's per-group connection slots.
+- **REG3 on a registered link resets nothing.** `on_registered` only records the
+  sign of life. The packets in flight, window, congestion state and stall gate
+  still describe that path.
+- **Not while a REG1 is unanswered**, because its answer changes the group id.
 
 ### Whole-bond re-home (`sender::rehome`, `--no-rehome` to disable)
 
