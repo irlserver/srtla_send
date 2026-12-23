@@ -14,7 +14,7 @@ use super::client_pin::{ClientPin, ClientVerdict};
 use super::connections::{count_answered, recover_connection, send_registration};
 use super::no_link_log::{NoLinkLog, log_event};
 use super::sequence::SequenceTracker;
-use super::uplink::{ConnIoMap, UplinkPacket};
+use super::uplink::{ConnIo, ConnIoMap, UplinkPacket};
 use super::uplink_recv::forward_to_client;
 use crate::config::{ConfigSnapshot, DynamicConfig};
 
@@ -664,19 +664,13 @@ pub fn forward_via_connection(
                 continue;
             }
             if let Some(io) = conn_io.get(&conn.conn_id) {
-                flush_connection(
-                    conn,
-                    &io.socket,
-                    seq_tracker,
-                    "ordering flush",
-                    packet_time_ms,
-                );
+                flush_connection(conn, io, seq_tracker, "ordering flush", packet_time_ms);
             }
         }
 
         if let Some(io) = conn_io.get(&connections[sel_idx].conn_id) {
             let conn = &mut connections[sel_idx];
-            flush_connection(conn, &io.socket, seq_tracker, "batch flush", packet_time_ms);
+            flush_connection(conn, io, seq_tracker, "batch flush", packet_time_ms);
         }
     }
 }
@@ -731,13 +725,7 @@ fn send_stall_probes(
             conn.label, probe_seq
         );
         if needs_flush && let Some(io) = conn_io.get(&conn.conn_id) {
-            flush_connection(
-                conn,
-                &io.socket,
-                seq_tracker,
-                "probe batch flush",
-                packet_time_ms,
-            );
+            flush_connection(conn, io, seq_tracker, "probe batch flush", packet_time_ms);
         }
     }
 }
@@ -757,13 +745,13 @@ fn send_stall_probes(
 /// exactly what should carry it.
 fn flush_connection(
     conn: &mut SrtlaConnection,
-    socket: &crate::net::BatchUdpSocket,
+    io: &ConnIo,
     seq_tracker: &mut SequenceTracker,
     what: &str,
     now: u64,
 ) {
     let flushed = conn.flush_batch(now, |datagrams| {
-        crate::net::send_all_datagrams(socket, datagrams)
+        crate::net::send_all_datagrams(&io.socket, datagrams, io.remote)
     });
     if let Err(e) = flushed {
         warn!("{}: {what} failed, marking for recovery: {}", conn.label, e);
@@ -796,7 +784,7 @@ pub(crate) fn flush_all_batches_at(
         if conn.has_queued_packets()
             && let Some(io) = conn_io.get(&conn.conn_id)
         {
-            flush_connection(conn, &io.socket, seq_tracker, "periodic batch flush", now);
+            flush_connection(conn, io, seq_tracker, "periodic batch flush", now);
         }
     }
 }
@@ -810,7 +798,6 @@ mod tests {
 
     use super::*;
     use crate::net::{BatchUdpSocket, SourceIpBinder};
-    use crate::sender::uplink::ConnIo;
     use crate::test_helpers::create_test_connection;
 
     /// An uplink whose socket can never send: an IPv4 socket pinned to an IPv6
@@ -826,7 +813,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         let remote = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9);
         ConnIo {
-            socket: Arc::new(BatchUdpSocket::new(socket, remote).unwrap()),
+            socket: Arc::new(BatchUdpSocket::new(socket).unwrap()),
             binder: Arc::new(SourceIpBinder),
             remote,
         }

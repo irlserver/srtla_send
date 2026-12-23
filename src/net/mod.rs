@@ -12,6 +12,8 @@ pub mod apple;
 pub mod batch_recv;
 mod socket;
 
+use std::net::SocketAddr;
+
 #[cfg(target_vendor = "apple")]
 pub use apple::AppleInterfaceBinder;
 pub use batch_recv::{BatchUdpSocket, RecvMmsgBuffer, recv_udp_batch};
@@ -59,7 +61,7 @@ impl std::error::Error for BatchSendError {
     }
 }
 
-/// Send the datagrams to the link's peer without waiting, and return how many the
+/// Send the datagrams to `to` without waiting, and return how many the
 /// kernel took.
 ///
 /// This is the I/O half of [`srtla_core::connection::SrtlaConnection::flush_batch`].
@@ -71,10 +73,11 @@ impl std::error::Error for BatchSendError {
 pub fn send_all_datagrams(
     socket: &BatchUdpSocket,
     bufs: &[&[u8]],
+    to: SocketAddr,
 ) -> Result<usize, BatchSendError> {
     let mut sent = 0;
     while sent < bufs.len() {
-        match socket.send_batch(&bufs[sent..]) {
+        match socket.send_batch(&bufs[sent..], to) {
             Ok(0) => break,
             Ok(n) => sent += n,
             Err(e) if is_send_buffer_full(&e) => break,

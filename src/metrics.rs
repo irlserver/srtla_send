@@ -290,7 +290,7 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     writeln!(
         out,
         "# HELP srtla_send_link_weight operator link weight from the ips file, normalised so the \
-         lowest link is 1 (classic mode only)"
+         lowest link is 1"
     )
     .ok();
     writeln!(out, "# TYPE srtla_send_link_weight gauge").ok();

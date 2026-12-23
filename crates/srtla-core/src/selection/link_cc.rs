@@ -1,9 +1,9 @@
 //! Per-link congestion-control soft cap.
 //!
 //! A small per-connection state machine that produces a `target_bps` —
-//! a soft cap on the rate the scheduler should push down this link.
-//! `target_bps` is reported in the stats, and the sustained `loss_degraded`
-//! latch feeds the routing loss gate. The instantaneous `BackingOff` state
+//! an estimate of the rate this link should stay below. It is only reported in
+//! the stats. What reaches the scheduler is the sustained `loss_degraded` latch,
+//! which feeds the routing loss gate. The instantaneous `BackingOff` state
 //! drives this controller's own bitrate backoff but does not gate routing.
 //!
 //! ## State machine
@@ -29,8 +29,7 @@
 //! matter how little we send down it. A soft cap cannot repair that
 //! loss, so reacting to it is pure downside: the decrease compounds for
 //! as long as the loss lasts, and loss that outlives the backoff drives
-//! the cap to the floor, where the BDP in-flight cap deselects a link
-//! that was carrying real traffic.
+//! the cap to the floor, on a link that is carrying real traffic.
 //!
 //! Three guards keep the decrease honest. Each covers a case the others
 //! cannot, and all three were needed before a link with steady wire loss
@@ -44,14 +43,14 @@
 //! - The **delivered floor** bounds the *depth*: never cap a link below
 //!   the rate it is visibly sustaining. This is the load-bearing one,
 //!   and the reason is easy to get backwards. `target_bps` **does not
-//!   pace**. It steers the scheduler between links; it does not throttle
-//!   this one. So a cut does not reduce what this link sends, and
-//!   measured throughput does *not* follow the cap down. A cap under
-//!   proven delivery is not a conservative estimate, it is a wrong one,
-//!   and nothing about it self-corrects — so the decrease compounds
-//!   until it hits `MIN_TARGET_BPS`. Under genuine congestion the floor
-//!   still converges, because there a cut steers traffic *off* the link,
-//!   throughput really does fall, and the floor follows it down.
+//!   pace**, and the scheduler does not read it. So a cut does not reduce
+//!   what this link sends, and measured throughput does *not* follow the
+//!   cap down. A cap under proven delivery is not a conservative
+//!   estimate, it is a wrong one, and nothing about it self-corrects — so
+//!   the decrease compounds until it hits `MIN_TARGET_BPS`. The throughput here is what the
+//!   link is *given*, so under genuine congestion the target stops at the
+//!   rate the scheduler still sends, which can be above what the bottleneck
+//!   lets through.
 //!
 //! - `BACKOFF_EFFICACY_TICKS` bounds the *duration*: if a ~39% cut has
 //!   not moved the loss, stop attributing it to ourselves
@@ -102,11 +101,9 @@ const BACKOFF_PERMILLE: u32 = 850;
 /// Loss below this line is loss we did not cause: we are not pushing
 /// enough traffic for it to be filling the bottleneck, so what we are
 /// seeing is wire loss (cell-edge SINR, HARQ residual, a lossy backhaul)
-/// that a lower soft cap cannot repair. Backing off only sheds bonding
-/// capacity we could otherwise use, and because the loss never clears,
-/// the decrease compounds every tick until the link is pinned at
-/// `MIN_TARGET_BPS` and the BDP in-flight cap deselects it — a link that
-/// was carrying megabits gets thrown away over a percent of wire loss.
+/// that a lower soft cap cannot repair. Because the loss never clears,
+/// the decrease would compound every tick until a link that can carry
+/// megabits is reported at `MIN_TARGET_BPS` over a percent of wire loss.
 ///
 /// The 30% line sits deliberately below the ~50% load a healthy link
 /// settles at (`Climbing` bounds the target at 2x measured throughput,
@@ -709,10 +706,8 @@ impl LinkCongestionState {
                     // No measured traffic this tick: hold the target instead of
                     // ramping into headroom that doesn't exist. A previously-idle
                     // link must re-justify growth from real throughput, otherwise
-                    // the BDP in-flight cap and the soft-cap multiplier (both
-                    // derived from target_bps) climb to MAX_TARGET_BPS and go
-                    // inert, so the link gets flooded with no brake on its first
-                    // real burst.
+                    // it is reported at MAX_TARGET_BPS without having carried
+                    // anything.
                     prev
                 }
             }
@@ -726,19 +721,17 @@ impl LinkCongestionState {
                 // is provably carrying right now.
                 //
                 // The floor matters because `target_bps` does not pace
-                // anything. It steers the scheduler *between* links; it
-                // does not throttle this one. So cutting it does not
-                // reduce what this link sends, and measured throughput
-                // does *not* follow the cut downwards. A cap under the
+                // anything, and the scheduler does not read it. So cutting
+                // it does not reduce what this link sends, and measured
+                // throughput does *not* follow the cut downwards. A cap under the
                 // rate the link is visibly sustaining is therefore not a
                 // conservative estimate, it is just a wrong one — and
                 // since it never becomes self-correcting, the decrease
                 // compounds until it hits MIN_TARGET_BPS.
                 //
-                // It still converges under real congestion: there,
-                // cutting a link's cap steers traffic *off* it, so its
-                // measured throughput really does fall, and the floor
-                // falls with it.
+                // The throughput is what the link is given, not what arrives.
+                // Under real congestion the target therefore stops at the rate
+                // the scheduler still sends, which can be above the bottleneck.
                 //
                 // Clamped to `prev` so a backoff can never raise the cap
                 // when the link is already delivering above it.
@@ -963,8 +956,7 @@ mod tests {
     /// feeding still sees NAKs — that is wire loss, not congestion we
     /// caused. Before the load gate, `BackingOff` compounded -15% every
     /// tick for as long as the loss lasted and pinned a multi-megabit
-    /// link at `MIN_TARGET_BPS`, where the BDP in-flight cap deselects
-    /// it outright.
+    /// link at `MIN_TARGET_BPS`.
     #[test]
     fn starved_link_with_wire_loss_does_not_ratchet_to_the_floor() {
         let mut cc = LinkCongestionState::default();
@@ -1125,8 +1117,8 @@ mod tests {
     }
 
     /// The load-bearing guard, and the one whose rationale is easiest to
-    /// get backwards. `target_bps` steers the scheduler between links; it
-    /// does not throttle this one. So measured throughput does not fall
+    /// get backwards. `target_bps` does not pace, and the scheduler does
+    /// not read it. So measured throughput does not fall
     /// when the cap is cut, and a cap below proven delivery never
     /// self-corrects — it just compounds to the floor.
     #[test]

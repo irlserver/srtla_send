@@ -75,12 +75,11 @@ mod unix_impl {
     /// `try_io`, so a `WouldBlock` clears readiness exactly as tokio's own I/O
     /// methods do. Sends never wait, so they are plain non-blocking syscalls.
     ///
-    /// The socket is deliberately **not** connected: `peer` carries the receiver
-    /// address explicitly on every send, and the receive path accepts datagrams
-    /// from any source. See [`BatchUdpSocket::new`].
+    /// The socket is deliberately **not** connected: every send names the receiver
+    /// address, and the receive path accepts datagrams from any source. See
+    /// [`BatchUdpSocket::new`].
     pub struct BatchUdpSocket {
         inner: UdpSocket,
-        peer: SockAddr,
         generation: u64,
         /// Monotonic `now_ms()` of the last confirmed kernel send on this
         /// socket (`0` = nothing sent yet). Owned by the socket so callers
@@ -89,7 +88,7 @@ mod unix_impl {
     }
 
     impl BatchUdpSocket {
-        /// Create a new BatchUdpSocket from a socket2::Socket, sending to `peer`.
+        /// Create a new BatchUdpSocket from a socket2::Socket.
         ///
         /// The socket must already be bound and set to non-blocking mode, and
         /// must **not** be connected. A connected UDP socket makes the kernel
@@ -100,10 +99,9 @@ mod unix_impl {
         /// binds its source address and then uses `sendto`/`recvfrom` for the
         /// same reason, so accepting any source is also the interoperable
         /// behavior.
-        pub fn new(socket: Socket, peer: SocketAddr) -> std::io::Result<Self> {
+        pub fn new(socket: Socket) -> std::io::Result<Self> {
             Ok(Self {
                 inner: UdpSocket::from_std(socket.into())?,
-                peer: peer.into(),
                 generation: super::next_socket_generation(),
                 last_sent_ms: AtomicU64::new(0),
             })
@@ -176,23 +174,25 @@ mod unix_impl {
         /// Send one control packet without waiting. A full send buffer is an error.
         /// The caller sends the same kind of packet again later, and waiting here
         /// would hold up every other uplink.
-        pub fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = SockRef::from(&self.inner).send_to(buf, &self.peer)?;
+        pub fn send(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+            let n = SockRef::from(&self.inner).send_to(buf, &to.into())?;
             self.record_sent();
             Ok(n)
         }
 
-        /// Send up to [`BATCH_SEND_SIZE`] datagrams to the peer in one `sendmmsg`
+        /// Send up to [`BATCH_SEND_SIZE`] datagrams to `to` in one `sendmmsg`
         /// syscall, without waiting.
         ///
         /// Returns the number of datagrams the kernel accepted, which may be
         /// fewer than requested once the send buffer fills. A buffer that is full
         /// from the start is a `WouldBlock` error.
-        pub fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+        pub fn send_batch(&self, bufs: &[&[u8]], to: SocketAddr) -> std::io::Result<usize> {
             let n = bufs.len().min(BATCH_SEND_SIZE);
             if n == 0 {
                 return Ok(0);
             }
+
+            let to = SockAddr::from(to);
 
             // Only initialize the `0..n` slots we actually send.
             let mut iov: [std::mem::MaybeUninit<libc::iovec>; BATCH_SEND_SIZE] =
@@ -213,8 +213,8 @@ mod unix_impl {
                 // The socket is unconnected, so every datagram carries its
                 // destination. `sendmmsg` only reads through msg_name; the cast
                 // to *mut is required by the C signature.
-                msg.msg_hdr.msg_name = self.peer.as_ptr() as *mut libc::c_void;
-                msg.msg_hdr.msg_namelen = self.peer.len();
+                msg.msg_hdr.msg_name = to.as_ptr() as *mut libc::c_void;
+                msg.msg_hdr.msg_namelen = to.len();
                 msg.msg_hdr.msg_iov = iov_ptr;
                 msg.msg_hdr.msg_iovlen = 1;
                 msgs[i].write(msg);
@@ -602,12 +602,12 @@ mod unix_impl {
             let a = loopback_socket();
             let b = loopback_socket();
             let (a_addr, b_addr) = (local_addr(&a), local_addr(&b));
-            let a = BatchUdpSocket::new(a, b_addr).unwrap();
-            let b = BatchUdpSocket::new(b, a_addr).unwrap();
+            let a = BatchUdpSocket::new(a).unwrap();
+            let b = BatchUdpSocket::new(b).unwrap();
 
             let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
-            assert_eq!(a.send_batch(&payloads).unwrap(), 3);
-            assert_eq!(a.send(b"four").unwrap(), 4);
+            assert_eq!(a.send_batch(&payloads, b_addr).unwrap(), 3);
+            assert_eq!(a.send(b"four", b_addr).unwrap(), 4);
 
             let mut buffer = RecvMmsgBuffer::new();
             let mut received = Vec::new();
@@ -636,12 +636,14 @@ mod unix_impl {
             let a = loopback_socket();
             let b = loopback_socket();
             a.set_send_buffer_size(1).unwrap();
-            let a = BatchUdpSocket::new(a, local_addr(&b)).unwrap();
+            let a = BatchUdpSocket::new(a).unwrap();
+            let to = local_addr(&b);
 
             let payload = [0u8; 1316];
             let batch = [&payload[..]; 32];
             for _ in 0..125 {
-                a.send_batch(&batch).expect("send_batch failed on loopback");
+                a.send_batch(&batch, to)
+                    .expect("send_batch failed on loopback");
             }
         }
 
@@ -788,26 +790,24 @@ mod fallback_impl {
     ///
     /// Uses tokio's UdpSocket directly since recvmmsg is not available.
     ///
-    /// As on Linux, the socket is left unconnected and `peer` supplies the
-    /// destination on every send; see the Linux [`BatchUdpSocket::new`] for why.
+    /// As on Linux, the socket is left unconnected and every send names its
+    /// destination; see the Linux [`BatchUdpSocket::new`] for why.
     pub struct BatchUdpSocket {
         inner: UdpSocket,
-        peer: SocketAddr,
         generation: u64,
         last_sent_ms: AtomicU64,
     }
 
     impl BatchUdpSocket {
-        /// Create a new BatchUdpSocket from a socket2::Socket, sending to `peer`.
+        /// Create a new BatchUdpSocket from a socket2::Socket.
         ///
         /// The socket must already be bound and set to non-blocking mode, and
         /// must not be connected.
-        pub fn new(socket: Socket, peer: SocketAddr) -> std::io::Result<Self> {
+        pub fn new(socket: Socket) -> std::io::Result<Self> {
             // Convert socket2::Socket to std::net::UdpSocket
             let std_socket: std::net::UdpSocket = socket.into();
             Ok(Self {
                 inner: UdpSocket::from_std(std_socket)?,
-                peer,
                 generation: super::next_socket_generation(),
                 last_sent_ms: AtomicU64::new(0),
             })
@@ -849,19 +849,19 @@ mod fallback_impl {
         /// Send one control packet without waiting. A full send buffer is an error.
         /// The caller sends the same kind of packet again later, and waiting here
         /// would hold up every other uplink.
-        pub fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = SockRef::from(&self.inner).send_to(buf, &self.peer.into())?;
+        pub fn send(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+            let n = SockRef::from(&self.inner).send_to(buf, &to.into())?;
             self.record_sent();
             Ok(n)
         }
 
-        /// Send several datagrams to the peer.
+        /// Send several datagrams to `to`.
         ///
         /// There is no `sendmmsg` off Linux, so this sends one at a time. Like
         /// `sendmmsg`, it reports an error only when the first datagram fails.
-        pub fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+        pub fn send_batch(&self, bufs: &[&[u8]], to: SocketAddr) -> std::io::Result<usize> {
             for (sent, buf) in bufs.iter().enumerate() {
-                match self.send(buf) {
+                match self.send(buf, to) {
                     Err(e) if sent == 0 => return Err(e),
                     Err(_) => return Ok(sent),
                     Ok(_) => {}
