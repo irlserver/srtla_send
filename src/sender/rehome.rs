@@ -321,8 +321,8 @@ fn rehome_bond(
                     conn.label
                 );
                 recover_connection(conn, seq_tracker);
-                // Its socket still points at the old receiver. An answer from there
-                // would pull the bond back.
+                // The old receiver may still answer this socket, and that would pull
+                // the bond back.
                 if let Some(reader) = reader_handles.remove(&conn.conn_id) {
                     reader.handle.abort();
                 }
@@ -675,10 +675,12 @@ mod tests {
         }
     }
 
-    /// Its old socket still reaches the old receiver, whose answer would pull the
+    /// The old receiver may still answer the old socket, and that would pull the
     /// bond back.
     #[tokio::test]
     async fn an_uplink_without_a_new_socket_neither_asks_nor_hears_the_old_receiver() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = receiver.local_addr().unwrap();
         struct Fails;
         impl crate::net::UplinkBinder for Fails {
             fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
@@ -694,18 +696,23 @@ mod tests {
         }
         bond.conn_io.get_mut(&ids[0]).unwrap().binder = Arc::new(Fails);
 
-        let resolver = StubResolver::new(vec![Some(vec![addr(2)])]);
+        let resolver = StubResolver::new(vec![Some(vec![new])]);
         let mut gate = RehomeGate::with_resolver(true, resolver);
         assert!(run_try_rehome(&mut bond, &mut gate, now_ms()).await);
         for (id, moved) in [(ids[0], false), (ids[1], true)] {
             assert_eq!(bond.reg.is_awaiting_reg3(id), moved);
             assert_eq!(bond.reader_handles.contains_key(&id), moved);
         }
-        assert_eq!(
-            bond.remotes(),
-            vec![addr(2)],
-            "its next socket dials the new one"
-        );
+        assert_eq!(bond.remotes(), vec![new]);
+
+        // Every tick registers it again, before it has a new socket.
+        send_registration(&bond.connections[0], &bond.conn_io, &mut bond.reg);
+        let old_socket = bond.conn_io[&ids[0]].socket.get_ref().local_addr().unwrap();
+        let asked_from_old_socket =
+            async { while receiver.recv_from(&mut [0; 512]).await.unwrap().1 != old_socket {} };
+        tokio::time::timeout(std::time::Duration::from_secs(2), asked_from_old_socket)
+            .await
+            .expect("it must ask the new receiver");
     }
 
     #[tokio::test]

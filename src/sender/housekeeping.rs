@@ -77,7 +77,7 @@ pub async fn handle_housekeeping(
         if let Some(ka) = conn.housekeeping_tick(config.mode.is_classic(), now_ms)
             && let Some(io) = conn_io.get(&conn.conn_id)
         {
-            let _ = io.socket.send(&ka);
+            let _ = io.socket.send(&ka, io.remote);
         }
 
         // The reader task self-heals via CONN_TIMEOUT, but a task death

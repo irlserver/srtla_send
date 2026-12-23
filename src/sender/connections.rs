@@ -26,7 +26,7 @@ pub fn send_registration(
         return;
     };
     if let Some(io) = conn_io.get(&conn.conn_id)
-        && let Err(e) = io.socket.send(&pkt)
+        && let Err(e) = io.socket.send(&pkt, io.remote)
     {
         debug!("{}: failed to send a registration: {e}", conn.label);
         reg.send_failed(conn.conn_id);
@@ -222,7 +222,7 @@ fn connect_uplink(
     let sock = create_uplink_socket(ip)?;
     binder.bind(&sock, ip)?;
     sock.set_nonblocking(true)?;
-    let socket = Arc::new(BatchUdpSocket::new(sock, remote)?);
+    let socket = Arc::new(BatchUdpSocket::new(sock)?);
 
     let conn_id = rand::rng().next_u64();
     let label = uplink_label(receiver_host, receiver_port, ip);
@@ -266,8 +266,7 @@ pub fn reconnect_uplink(
     Ok(())
 }
 
-/// Re-open this uplink's socket against whatever `io.remote` currently holds and
-/// reset the connection's protocol state.
+/// Re-open this uplink's socket and reset the connection's protocol state.
 ///
 /// Shared by the per-uplink reconnect above and the whole-bond re-home in
 /// [`super::rehome`], which repoints `io.remote` for *every* uplink first and
@@ -284,7 +283,7 @@ pub(super) fn rebuild_uplink_socket(
     let sock = create_uplink_socket(conn.local_ip)?;
     io.binder.bind(&sock, conn.local_ip)?;
     sock.set_nonblocking(true)?;
-    io.socket = Arc::new(BatchUdpSocket::new(sock, io.remote)?);
+    io.socket = Arc::new(BatchUdpSocket::new(sock)?);
 
     conn.reset_for_reconnect(now);
     // A reconnected link comes back with an empty packet log, so the tracker
@@ -653,9 +652,7 @@ mod tests {
         let (connections, mut conn_io) = pinned_bond().await;
         let [first, second] = [connections[0].conn_id, connections[1].conn_id];
         // An IPv4 socket cannot send to an IPv6 address.
-        let sock = create_uplink_socket("127.0.0.1".parse().unwrap()).unwrap();
-        conn_io.get_mut(&first).unwrap().socket =
-            Arc::new(BatchUdpSocket::new(sock, "[::1]:9".parse().unwrap()).unwrap());
+        conn_io.get_mut(&first).unwrap().remote = "[::1]:9".parse().unwrap();
         let mut reg = SrtlaRegistrationManager::new();
         let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
         reg.process_registration_packet(first, &ngp, now_ms());
@@ -855,7 +852,7 @@ mod tests {
         let entry = &io[&connections[0].conn_id];
         let local = entry.socket.get_ref().local_addr().unwrap();
         assert!(local.is_ipv4(), "bound as {local}");
-        entry.socket.send(b"hello").unwrap();
+        entry.socket.send(b"hello", entry.remote).unwrap();
         let mut buf = [0u8; 16];
         let (n, from) = tokio::time::timeout(
             std::time::Duration::from_secs(2),

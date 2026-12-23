@@ -70,8 +70,8 @@ where
 /// Create a UDP socket with the standard nonblocking and buffer configuration.
 ///
 /// The caller applies an [`UplinkBinder`] and then hands the socket to
-/// `BatchUdpSocket::new` together with the receiver address. The socket is never
-/// connected; see that constructor for why.
+/// `BatchUdpSocket::new`. The socket is never connected; see that constructor for
+/// why.
 ///
 /// An IPv4-mapped IPv6 source (`::ffff:a.b.c.d`) is an IPv4 address and gets an
 /// IPv4 socket, so it reaches IPv4 receivers like any other IPv4 source.

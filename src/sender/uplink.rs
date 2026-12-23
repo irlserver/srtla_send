@@ -16,11 +16,13 @@ pub type ConnectionId = u64;
 /// The I/O half of an uplink, lifted out of the pure [`SrtlaConnection`] so the
 /// connection owns no socket. Held shell-side in a [`ConnIoMap`] keyed by
 /// `conn_id` — the same stable-id lifecycle as [`ReaderHandle`]s, so no index
-/// stays in lockstep with the connections vec. `binder`/`remote` are retained
-/// for reconnect, which re-creates the socket in place.
+/// stays in lockstep with the connections vec. `binder` is retained for
+/// reconnect, which re-creates the socket in place.
 pub struct ConnIo {
     pub socket: Arc<BatchUdpSocket>,
     pub binder: Arc<dyn UplinkBinder>,
+    /// Where every send goes. The socket does not keep a copy, so an uplink that
+    /// could not open a new socket in a re-home sends to the new address too.
     pub remote: SocketAddr,
 }
 
