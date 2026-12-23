@@ -1325,19 +1325,19 @@ mod tests {
             SILENCE_PULL_FLOOR_MS
         );
         // Fast link: 2x RTT sits under the floor, floor wins.
-        c.rtt.kalman_rtt.update(50.0);
+        c.rtt.update_estimate(50, 1_000);
         assert_eq!(
             c.silence_pull_window_ms(STALL_ACK_STALE_MS),
             SILENCE_PULL_FLOOR_MS
         );
         // Satellite-class link: 2x RTT, so a silence shorter than the path's
         // own round trip never pulls.
-        c.rtt.kalman_rtt.reset();
-        c.rtt.kalman_rtt.update(300.0);
+        c.rtt.reset();
+        c.rtt.update_estimate(300, 1_000);
         assert_eq!(c.silence_pull_window_ms(STALL_ACK_STALE_MS), 600);
         // Beyond the staleness window the latch owns the decision.
-        c.rtt.kalman_rtt.reset();
-        c.rtt.kalman_rtt.update(2000.0);
+        c.rtt.reset();
+        c.rtt.update_estimate(2000, 1_000);
         assert_eq!(
             c.silence_pull_window_ms(STALL_ACK_STALE_MS),
             STALL_ACK_STALE_MS
@@ -1645,7 +1645,7 @@ mod tests {
 
     #[test]
     fn any_delivery_proof_clears_the_unproven_count() {
-        use srtla_core::config_snapshot::STALL_MIN_UNPROVEN_SENDS;
+        use srtla_core::config_snapshot::{STALL_LOSS_WEIGHT, STALL_MIN_UNPROVEN_SENDS};
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut conns = rt.block_on(create_test_connections(1));
@@ -1662,13 +1662,16 @@ mod tests {
         assert!(conns[0].handle_srtla_ack_specific(210, false, now + 5));
         assert_eq!(conns[0].unproven_sends, 0);
 
-        // NAKs, cumulative ACKs and ACKs that came back on another link are
-        // not proof and leave the count alone.
+        // Cumulative ACKs and ACKs that came back on another link are not
+        // proof and leave the count alone. A NAK adds to it.
         send_payload(&mut conns[0], 300, STALL_MIN_UNPROVEN_SENDS, now);
         conns[0].handle_nak(300, false, now);
         conns[0].handle_srt_ack(305, now, true);
         assert!(conns[0].handle_srtla_ack_foreign(310));
-        assert_eq!(conns[0].unproven_sends, STALL_MIN_UNPROVEN_SENDS);
+        assert_eq!(
+            conns[0].unproven_sends,
+            STALL_MIN_UNPROVEN_SENDS + STALL_LOSS_WEIGHT
+        );
     }
 
     #[test]

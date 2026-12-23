@@ -74,6 +74,9 @@ mod tests {
         /// Nothing gets through in either direction: an AP that vanished
         /// without a deauth, or an upstream that went dark.
         Blackhole,
+        /// Keepalives pass both ways and every data packet is lost, as on a
+        /// path that drops large packets.
+        DropsData,
     }
 
     #[derive(Clone, Copy)]
@@ -132,6 +135,7 @@ mod tests {
         state: [PathState; 2],
         /// Packets per second each link can carry; 0 = unlimited.
         cap_pps: [u64; 2],
+        latency_ms: u64,
         link_free_at: [f64; 2],
         last_arrival: [u64; 2],
         rng: Rng,
@@ -194,6 +198,7 @@ mod tests {
                 rtt_ms,
                 state: [PathState::Alive { loss_permille: 0 }; 2],
                 cap_pps: [0; 2],
+                latency_ms: LATENCY_MS,
                 link_free_at: [0.0; 2],
                 last_arrival: [0; 2],
                 rng: Rng(seed),
@@ -240,7 +245,7 @@ mod tests {
                 },
                 quality_enabled: !self.classic,
                 conn_timeout_ms: CONN_TIMEOUT_MS,
-                negotiated_latency_ms: LATENCY_MS as u32,
+                negotiated_latency_ms: self.latency_ms as u32,
                 ..ConfigSnapshot::default()
             }
         }
@@ -265,8 +270,9 @@ mod tests {
         }
 
         /// Whether one packet makes it from sender to receiver on `link`.
-        fn forward_ok(&mut self, link: usize) -> bool {
+        fn forward_ok(&mut self, link: usize, data: bool) -> bool {
             match self.state[link] {
+                PathState::DropsData => !data,
                 PathState::Alive { loss_permille } => self.rng.permille() >= loss_permille,
                 _ => false,
             }
@@ -284,12 +290,13 @@ mod tests {
                     now.saturating_sub(self.last_arrival[link]) < RECEIVER_CONN_TIMEOUT_MS
                 }
                 PathState::Blackhole => false,
+                PathState::DropsData => true,
             }
         }
 
         /// When a packet sent on `link` now reaches the receiver, or `None`
         /// if the link loses it or its queue is full.
-        fn forward_arrival(&mut self, link: usize, now: u64) -> Option<u64> {
+        fn forward_arrival(&mut self, link: usize, now: u64, data: bool) -> Option<u64> {
             let mut leave = now as f64;
             if self.cap_pps[link] > 0 {
                 let start = self.link_free_at[link].max(now as f64);
@@ -299,7 +306,7 @@ mod tests {
                 self.link_free_at[link] = start + 1000.0 / self.cap_pps[link] as f64;
                 leave = start;
             }
-            if !self.forward_ok(link) {
+            if !self.forward_ok(link, data) {
                 return None;
             }
             Some(leave.ceil() as u64 + self.rtt_ms[link] / 2)
@@ -321,7 +328,7 @@ mod tests {
                 let Some(seq) = srtla_protocol::SrtData::sequence_number(data) else {
                     continue;
                 };
-                if let Some(at) = self.forward_arrival(link, now) {
+                if let Some(at) = self.forward_arrival(link, now, true) {
                     self.schedule(at, Ev::Arrive { link, seq });
                 }
             }
@@ -331,7 +338,12 @@ mod tests {
         /// (retransmits get the best-path override), queue it, and queue a
         /// duplicate probe on each held-out link when its cadence is due.
         fn send_payload(&mut self, now: u64, cfg: &ConfigSnapshot, seq: u32, rtx: bool) -> usize {
-            let idx = choose_link(&mut self.conns, self.last_idx, now, cfg, rtx)
+            let lost_on = if rtx {
+                self.tracker.get(seq, now)
+            } else {
+                None
+            };
+            let idx = choose_link(&mut self.conns, self.last_idx, now, cfg, rtx, lost_on)
                 .expect("a link is always selectable");
             self.last_idx = Some(idx);
             let pkt = Self::data_packet(seq, rtx);
@@ -386,7 +398,7 @@ mod tests {
                 .missing
                 .keys()
                 .copied()
-                .filter(|s| self.first_sent[s] + LATENCY_MS <= now)
+                .filter(|s| self.first_sent[s] + self.latency_ms <= now)
                 .collect();
             for s in late {
                 self.missing.remove(&s);
@@ -520,7 +532,7 @@ mod tests {
                     kas.push(self.conns[link].keepalive_packet(now).to_vec());
                 }
                 for pkt in kas {
-                    if let Some(at) = self.forward_arrival(link, now) {
+                    if let Some(at) = self.forward_arrival(link, now, false) {
                         self.schedule(at, Ev::KeepaliveArrive { link, pkt });
                     }
                 }
@@ -871,6 +883,87 @@ mod tests {
             }];
             let out = sim.run(rate, 40_000, &steps, 0);
             assert_fed_at_most(&out, 1_600, &format!("classic {rate} pkt/s"));
+        }
+    }
+
+    // --- Resends ---
+
+    /// What the receiver had to drop at a latency that leaves room for only a
+    /// few resends.
+    fn drops(mut sim: Sim, latency_ms: u64, rate: u64, steps: &[Step]) -> u64 {
+        sim.latency_ms = latency_ms;
+        sim.run(rate, 25_000, steps, 0).receiver_drops
+    }
+
+    #[test]
+    fn a_cut_loses_nothing_at_short_latency() {
+        // The dead link looks as good as before until the stall guard holds it
+        // out, which takes longer than this latency.
+        for state in [PathState::DeadInbound, PathState::Blackhole] {
+            for (latency, rate) in [(200, 50), (200, 150), (300, 400), (500, 150)] {
+                let sim = jittered([30, 45], 0x7e5e ^ rate);
+                let steps = [Step {
+                    at_ms: 15_000,
+                    link: 0,
+                    state,
+                }];
+                let lost = drops(sim, latency, rate, &steps);
+                assert_eq!(lost, 0, "{state:?}, {latency} ms, {rate} pkt/s");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_that_drops_only_data_loses_nothing() {
+        // Its keepalive echoes keep it in the bond.
+        for rate in [50, 150, 400] {
+            let steps = [Step {
+                at_ms: 10_000,
+                link: 0,
+                state: PathState::DropsData,
+            }];
+            let lost = drops(jittered([30, 45], 0xbeef ^ rate), 700, rate, &steps);
+            assert_eq!(lost, 0, "{rate} pkt/s");
+        }
+    }
+
+    #[test]
+    fn an_overloaded_link_loses_nothing() {
+        // Link 1 takes 60 packets/s and drops the rest.
+        for rate in [150, 500] {
+            let mut sim = jittered([40, 60], 0x4e4e ^ rate);
+            sim.cap_pps = [0, 60];
+            let lost = drops(sim, 1_000, rate, &lossy([20, 0]));
+            assert_eq!(lost, 0, "{rate} pkt/s");
+        }
+    }
+
+    #[test]
+    fn a_dead_link_stays_held_out_while_its_sibling_pauses() {
+        for rate in [100, 400] {
+            let mut steps = vec![Step {
+                at_ms: 10_000,
+                link: 0,
+                state: PathState::DeadInbound,
+            }];
+            for at_ms in (14_000..24_000).step_by(2_000) {
+                steps.push(Step {
+                    at_ms,
+                    link: 1,
+                    state: PathState::Blackhole,
+                });
+                steps.push(Step {
+                    at_ms: at_ms + 500,
+                    link: 1,
+                    state: PathState::Alive { loss_permille: 0 },
+                });
+            }
+            let out = jittered([30, 45], 0x1a7c ^ rate).run(rate, 25_000, &steps, 0);
+            assert_eq!(
+                (out.fresh_after_gate, out.retransmits_after_gate),
+                (0, 0),
+                "{rate} pkt/s: {out:?}"
+            );
         }
     }
 

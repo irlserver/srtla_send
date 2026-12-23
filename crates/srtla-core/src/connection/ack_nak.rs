@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 use srtla_protocol::*;
 
 use super::{PENDING_NAK_TIMEOUT_MS, PendingNak, SrtlaConnection};
+use crate::config_snapshot::STALL_LOSS_WEIGHT;
 use crate::seq::{NO_ACK_YET, seq_after, seq_diff, seq_next, seq_normalize};
 
 /// Widest newly-ACKed range that is cleared by walking sequence numbers instead
@@ -135,6 +136,11 @@ impl SrtlaConnection {
             self.congestion
                 .handle_nak(&mut self.window, seq, &self.label, now_ms);
         } else if let Some(sent_ms) = entry {
+            // The packet's resend goes over another link, so the loss itself has
+            // to count against a link that has proven nothing since.
+            if self.unproven_sends > 0 {
+                self.unproven_sends = self.unproven_sends.saturating_add(STALL_LOSS_WEIGHT);
+            }
             // The receiver reports a gap as soon as a later sequence arrives on
             // any link, so a sub-millisecond inversion between two links reads
             // as a loss here. The charge waits for evidence from this link.

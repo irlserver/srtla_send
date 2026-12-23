@@ -96,10 +96,11 @@ pub fn select_connection_idx(
 /// latch, so a sub-second stall (a HARQ pause, a handover) stops receiving
 /// payload almost immediately instead of for the whole staleness window.
 ///
-/// A link is gated only when at least one un-latched, un-pulled schedulable
-/// link exists to carry the traffic. That "any healthy" guard guarantees we
-/// never gate the last usable link, so the mode selectors can treat a gated
-/// link as unschedulable without a fallback pass. When the guard is off,
+/// A pulled link is gated only while an un-latched, un-pulled schedulable link
+/// can carry the traffic, and a latched link while an un-latched one can. So
+/// the last usable link is never gated, and the mode selectors can treat a
+/// gated link as unschedulable without a fallback pass. A healthy link that
+/// pauses for a moment does not send the stream back into a dead one. When the guard is off,
 /// flag, latch, and pull are all cleared, restoring byte-for-byte baseline
 /// selection.
 ///
@@ -110,14 +111,16 @@ pub fn select_connection_idx(
 #[inline]
 fn apply_stall_gate(conns: &mut [SrtlaConnection], current_time_ms: u64, config: &ConfigSnapshot) {
     let mut any_healthy = false;
+    let mut any_unlatched = false;
     for c in conns.iter_mut() {
         if c.refresh_stall_state(current_time_ms, config) {
-            any_healthy = true;
+            any_unlatched = true;
+            any_healthy |= !c.silence_pulled;
         }
     }
     if config.stall_deselect {
         for c in conns.iter_mut() {
-            c.apply_stall_gate_decision(any_healthy);
+            c.apply_stall_gate_decision(any_healthy, any_unlatched);
         }
     }
 }

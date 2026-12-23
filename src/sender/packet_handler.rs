@@ -423,13 +423,16 @@ pub(crate) fn note_srt_session_start(
 /// Pick the link for one packet from the local SRT client: normal
 /// selection, then the best-path override for must-land traffic
 /// (`must_land`: a data packet inside a keyframe window, or an SRT
-/// retransmit).
+/// retransmit). `lost_on` is the link that carried a retransmitted packet the
+/// last time. In enhanced mode the packet goes over another link if one is
+/// usable.
 pub(crate) fn choose_link(
     connections: &mut [SrtlaConnection],
     last_selected_idx: Option<usize>,
     now_ms: u64,
     config_snap: &ConfigSnapshot,
     must_land: bool,
+    lost_on: Option<u64>,
 ) -> Option<usize> {
     let mut sel_idx = select_connection_idx(connections, last_selected_idx, now_ms, config_snap);
 
@@ -471,6 +474,13 @@ pub(crate) fn choose_link(
             best_idx as i64
         );
         sel_idx = Some(best_idx);
+    }
+    if !config_snap.mode.is_classic()
+        && let Some(idx) = sel_idx
+        && lost_on == Some(connections[idx].conn_id)
+        && let Some(other) = srtla_core::priority::select_resend_idx(connections, idx, now_ms)
+    {
+        sel_idx = Some(other);
     }
     sel_idx
 }
@@ -542,14 +552,15 @@ pub fn handle_srt_datagram(
         return;
     }
 
+    // `seq` is `None` for control packets, which have no retransmit bit.
+    let resent = seq.filter(|_| srtla_protocol::SrtData::is_retransmit(pkt));
     let sel_idx = choose_link(
         connections,
         *last_selected_idx,
         packet_time_ms,
         config_snap,
-        seq.is_some()
-            && (critical_window.is_critical_now(packet_time_ms)
-                || srtla_protocol::SrtData::is_retransmit(pkt)),
+        resent.is_some() || (seq.is_some() && critical_window.is_critical_now(packet_time_ms)),
+        resent.and_then(|s| seq_tracker.get(s, packet_time_ms)),
     );
 
     if let Some(sel_idx) = sel_idx {

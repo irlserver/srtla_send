@@ -355,8 +355,8 @@ impl SrtlaConnection {
     }
 
     /// Refresh liveness timeout, delivery budget, silence pull and stall latch
-    /// for this selection pass. Returns `true` when this link is a healthy
-    /// carrier (not timed out, schedulable, not latched, not silence-pulled).
+    /// for this selection pass. Returns `true` when this link can carry traffic
+    /// (not timed out, schedulable, not latched). It may be silence-pulled.
     pub(crate) fn refresh_stall_state(&mut self, now_ms: u64, config: &ConfigSnapshot) -> bool {
         self.conn_timeout_ms = config.conn_timeout_ms;
         self.delay_budget_ms = config.negotiated_latency_ms;
@@ -377,17 +377,17 @@ impl SrtlaConnection {
             config.stall_min_in_flight,
             config.stall_ack_stale_ms,
         );
-        !self.is_timed_out(now_ms)
-            && self.is_schedulable()
-            && !self.stall_latched()
-            && !self.silence_pulled
+        !self.is_timed_out(now_ms) && self.is_schedulable() && !self.stall_latched()
     }
 
-    /// Apply the pool-wide stall-gating decision computed after every link ran
-    /// [`Self::refresh_stall_state`].
+    /// Gate this link if a better one can carry the traffic, after every link
+    /// ran [`Self::refresh_stall_state`]. A silence pull needs a healthy link. A
+    /// latched link also gives way to one that is only pulled: that one has
+    /// paused, while this one has stopped delivering.
     #[inline]
-    pub(crate) fn apply_stall_gate_decision(&mut self, any_healthy: bool) {
-        self.stall_gated = any_healthy && (self.stall_latched() || self.silence_pulled);
+    pub(crate) fn apply_stall_gate_decision(&mut self, any_healthy: bool, any_unlatched: bool) {
+        self.stall_gated =
+            (any_healthy && self.silence_pulled) || (any_unlatched && self.stall_latched());
     }
 
     /// Update this link's sole-carrier election state for the current pass.
@@ -586,7 +586,7 @@ impl SrtlaConnection {
     }
 
     /// The round trip the rejoin timeliness check judges a latched link by:
-    /// the lower of the smoothed RTT and the 3 s windowed minimum. Receivers
+    /// the 3 s windowed minimum. Receivers
     /// that batch SRTLA ACKs (BELABOX acknowledges every 10 packets per
     /// connection) hold the ACK for a packet sent before an outage, or for a
     /// latched link's sparse probes, until the batch fills. That sample comes
