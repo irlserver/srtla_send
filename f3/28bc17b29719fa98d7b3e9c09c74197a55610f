@@ -1,0 +1,19 @@
+crates/srtla-core/src/connection/batch_send.rs
+  s_d21a311bc69f47::t_3999c22a5f135f 249-251,253-254,257-265,267,449-463
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f328bc17b29719fa98d7b3e9c09c74197a55610f",
+  "prompts": {},
+  "sessions": {
+    "s_d21a311bc69f47": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_d21a311bc69f47",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
