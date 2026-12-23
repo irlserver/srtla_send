@@ -1,0 +1,27 @@
+AGENTS.md
+  s_0f10b9fe70d4d4::t_de82f84b109095 291
+crates/srtla-core/src/connection/delivery.rs
+  s_0f10b9fe70d4d4::t_4265dc6f686e44 14-16,49-54,103-113
+crates/srtla-core/src/connection/mod.rs
+  s_0f10b9fe70d4d4::t_2310ab2854a8e6 16,714,729-731,761,893-896,1331,1357
+src/sender/packet_handler.rs
+  s_0f10b9fe70d4d4::t_9d44c14fb1a001 910,923,925-940
+src/tests/selection/dead_link_sim_tests.rs
+  s_0f10b9fe70d4d4::t_91e8a795aab8c1 115-116,640,685,845,985-997
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d2af9402335da89da9f288c6530d074859e945f9",
+  "prompts": {},
+  "sessions": {
+    "s_0f10b9fe70d4d4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_0f10b9fe70d4d4",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
