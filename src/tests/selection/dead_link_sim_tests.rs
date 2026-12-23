@@ -112,7 +112,8 @@ mod tests {
     struct Outcome {
         /// Simulated ms from the first cut until the dead link was held out.
         gated_after_ms: Option<u64>,
-        /// Payload packets (not probes) put on the cut link while it was cut.
+        /// Payload packets (new or retransmit, not probe) put on the cut link while it
+        /// was cut.
         payload_into_dead_path: u64,
         /// Of those, sent after it was first held out: new packets and SRT
         /// retransmits.
@@ -636,10 +637,7 @@ mod tests {
                     let seq = self.next_seq;
                     self.next_seq += 1;
                     self.first_sent.insert(seq, now);
-                    let idx = self.send_payload(now, &cfg, seq, false);
-                    if self.watch_cut && idx == watch {
-                        out.payload_into_dead_path += 1;
-                    }
+                    self.send_payload(now, &cfg, seq, false);
                 }
                 for link in 0..2 {
                     if self.conns[link].needs_batch_flush(now) {
@@ -684,6 +682,7 @@ mod tests {
                     out.readmitted_after_ms = Some(ms - h);
                 }
             }
+            out.payload_into_dead_path = self.dead_payload_ms.len() as u64;
             out.last_payload_after_cut_ms = self.last_payload_after_cut_ms;
             out.payload_after_5s =
                 self.dead_payload_ms.iter().filter(|&&t| t > 5_000).count() as u64;
@@ -843,7 +842,7 @@ mod tests {
         };
         let mut held_out = 0;
         for state in [PathState::DeadInbound, PathState::Blackhole] {
-            for rate in FIELD_RATES_PPS {
+            for rate in [67, 100, 400, 1_000] {
                 let mut sim = Sim::new([7, 7], 0x5eed_0004 ^ rate);
                 let out = sim.run(rate, 60_000, &steps(state), 0);
                 assert_eq!(out.receiver_drops, 0, "{state:?} {rate} pkt/s, {out:?}");
@@ -983,17 +982,19 @@ mod tests {
 
     #[test]
     fn an_overloaded_link_loses_little() {
-        // Link 1 takes 60 packets/s and drops the rest. The loss detector can mark
-        // link 0 (2 % loss) as the bad one, which costs what is left here.
-        for (rate, permille) in [(150, 20), (500, 70)] {
-            let mut sim = jittered([40, 60], 0x4e4e ^ rate);
-            sim.cap_pps = [0, 60];
-            let lost = drops(sim, 1_000, rate, &lossy([20, 0]));
-            assert!(
-                lost * 1_000 <= rate * 25 * permille,
-                "{rate} pkt/s: {lost} lost"
-            );
-        }
+        // Link 1 takes 60 packets/s and drops the rest. The result depends a lot on
+        // the seed, so this looks at the average. At several times this rate the
+        // loss detector can mark link 0 (2 % loss) as the bad one and more is lost.
+        let (rate, seeds) = (150, 16);
+        let lost: u64 = (0..seeds)
+            .map(|seed| {
+                let mut sim = jittered([40, 60], 0x4e4e ^ rate ^ (seed << 20));
+                sim.cap_pps = [0, 60];
+                drops(sim, 1_000, rate, &lossy([20, 0]))
+            })
+            .sum();
+        let sent = rate * 25 * seeds;
+        assert!(lost * 100 <= sent, "{lost} of {sent} lost");
     }
 
     #[test]

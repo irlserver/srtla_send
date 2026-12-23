@@ -288,6 +288,7 @@ queue of seconds, and every packet in it is a hole the receiver waits for.
   (`connection::delivery`). The in-flight count does not work here: when the
   resend of a queued packet arrives over another link, the cumulative SRT ACK
   clears it everywhere, and the slow link looks empty.
+  Packets still in our own queue count as well, whatever a keepalive echo says.
 - **The floor is 16 packets.** A link without a measured rate can start with that,
   and it bounds the burst onto a link that comes back.
 - **A late or lossy link takes the overflow, up to its own cap.** It gets nothing

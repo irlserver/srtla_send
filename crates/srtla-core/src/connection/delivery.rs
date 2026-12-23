@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 /// Shortest span one rate sample covers.
 const SAMPLE_MS: u64 = 500;
 
-/// Most packets remembered as on the path, far above any in-flight cap. It bounds
-/// the memory of a link that is alone and dead.
-const ON_PATH_MAX: usize = 8_192;
+/// Most packets remembered as on the path. It bounds the memory of a link that is
+/// alone and dead, so an in-flight cap has to stay below it.
+pub const ON_PATH_MAX: usize = 8_192;
 
 #[derive(Debug, Clone, Default)]
 pub struct Delivery {
@@ -46,11 +46,13 @@ impl Delivery {
             self.on_path.drain(..=newest);
         }
 
-        let start_ms = *self.sample_start_ms.get_or_insert(now_ms);
+        // The first ACK only starts the clock: what it reports arrived earlier.
+        let Some(start_ms) = self.sample_start_ms else {
+            self.sample_start_ms = Some(now_ms);
+            return;
+        };
+        self.sample_packets += seqs.len();
         let elapsed_ms = now_ms.saturating_sub(start_ms);
-        if elapsed_ms > 0 {
-            self.sample_packets += seqs.len();
-        }
         if elapsed_ms >= SAMPLE_MS {
             let pps = self.sample_packets as f64 * 1000.0 / elapsed_ms as f64;
             self.recent_pps = [self.recent_pps[1], pps];
@@ -96,6 +98,17 @@ mod tests {
             let pps = rate_after(ack_every, gap_ms, 200);
             assert!((pps - 100.0).abs() < 1.0, "{ack_every} per ACK: {pps}");
         }
+    }
+
+    #[test]
+    fn acks_that_arrive_together_all_count() {
+        let mut delivery = Delivery::default();
+        for burst in 0..10 {
+            for _ in 0..50 {
+                delivery.on_ack(&[0; 10], 1_000 + burst * 500);
+            }
+        }
+        assert_eq!(delivery.pps(), 1_000.0);
     }
 
     #[test]

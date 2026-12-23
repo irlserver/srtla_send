@@ -907,6 +907,7 @@ mod tests {
         assert_eq!(conn.in_flight_packets, 4, "only what left the host");
         assert_eq!(conn.unproven_sends, 20, "the link owes proof for all");
         assert_eq!(conn.get_score(), idle_score / 21);
+        assert_eq!(conn.packets_on_path(), 20);
 
         // The receiver misses them. A NAK does not free capacity either.
         for seq in 0..20 {
@@ -919,7 +920,24 @@ mod tests {
         conn.handle_srt_ack(9, 1_090, false);
         assert_eq!(conn.take_batch(1_100).len(), 10);
         assert_eq!(conn.in_flight_packets, 10);
+        assert_eq!(conn.packets_on_path(), 14, "4 sent, 10 of 16 queued");
         assert!(conn.connected);
+
+        conn.mark_for_recovery();
+        assert_eq!(conn.packets_on_path(), 0, "a new group owes no feedback");
+    }
+
+    #[tokio::test]
+    async fn a_keepalive_echo_does_not_clear_what_is_still_queued() {
+        let mut conn = create_test_connection().await;
+        for seq in 0..20 {
+            conn.queue_data_packet(&[0u8; 100], Some(seq), 1_000);
+        }
+        conn.flush_batch(1_000, |_| Ok::<_, std::io::Error>(4))
+            .unwrap();
+        let keepalive = conn.keepalive_packet(1_020);
+        conn.handle_keepalive_echo(&keepalive, 1_060);
+        assert_eq!(conn.packets_on_path(), 16);
     }
 
     /// Whichever link carries a retransmit takes over the sequence in the

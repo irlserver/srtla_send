@@ -13,7 +13,7 @@ use std::net::IpAddr;
 pub use batch_send::{BATCH_SEND_SIZE, BatchSender};
 pub use bitrate::BitrateTracker;
 pub use congestion::CongestionControl;
-use delivery::Delivery;
+use delivery::{Delivery, ON_PATH_MAX};
 pub use incoming::SrtlaIncoming;
 pub use reconnection::ReconnectionState;
 pub use rtt::RttTracker;
@@ -711,7 +711,7 @@ impl SrtlaConnection {
     pub fn in_flight_cap(&self) -> i32 {
         let round_trip_s = self.rtt.rtt_min_ms.max(IN_FLIGHT_CAP_MIN_RTT_MS) / 1000.0;
         ((self.delivery.pps() * round_trip_s * IN_FLIGHT_CAP_MULT) as i32)
-            .max(IN_FLIGHT_CAP_MIN_PACKETS)
+            .clamp(IN_FLIGHT_CAP_MIN_PACKETS, ON_PATH_MAX as i32 - 1)
     }
 
     /// Whether this link has more on its path than [`Self::in_flight_cap`].
@@ -726,7 +726,9 @@ impl SrtlaConnection {
     /// link has delivered meanwhile.
     #[inline]
     pub fn packets_on_path(&self) -> i32 {
-        self.delivery.packets_on_path()
+        self.delivery
+            .packets_on_path()
+            .saturating_add(self.batch_sender.queued_count())
     }
 
     #[inline(always)]
@@ -756,8 +758,7 @@ impl SrtlaConnection {
         if self.batch_sender.is_full() {
             return false;
         }
-        if let Some(seq) = seq {
-            self.delivery.on_send(seq, send_time_ms);
+        if seq.is_some() {
             self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
         }
         // Track bytes for bitrate calculation (tracked at queue time)
@@ -785,7 +786,6 @@ impl SrtlaConnection {
         self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
         self.bitrate.update_on_send(data.len() as u64);
         self.record_probe(seq as i32, send_time_ms);
-        self.delivery.on_send(seq, send_time_ms);
         self.batch_sender.queue_packet(data, None, send_time_ms)
     }
 
@@ -889,6 +889,10 @@ impl SrtlaConnection {
             for (data, seq, send_time_ms) in queue.iter().take(sent) {
                 if let Some(seq) = seq {
                     self.register_sent_payload(data, seq as i32, send_time_ms);
+                }
+                // Probes are queued without a sequence, but they fill the path too.
+                if let Some(seq) = SrtData::sequence_number(data) {
+                    self.delivery.on_send(seq, now);
                 }
             }
             queue.finish_flush(sent, now);
@@ -1324,6 +1328,7 @@ impl SrtlaConnection {
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
+        self.delivery = Delivery::default();
         self.in_flight_packets = 0;
         // Packets forwarded before REG3 were sent before the receiver knew the
         // link; it owes no proof for them.
@@ -1349,6 +1354,7 @@ impl SrtlaConnection {
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
+        self.delivery = Delivery::default();
         self.highest_acked_seq = NO_ACK_YET;
         self.batch_sender.reset();
         self.phase = LinkPhase::Registering;
@@ -1475,7 +1481,6 @@ impl SrtlaConnection {
         // consumers rebaseline their deltas when the epoch changes.
         self.srtla_ack_epoch = next_srtla_ack_epoch();
         self.last_srtla_ack_ms = 0;
-        self.delivery = Delivery::default();
 
         // Reset submodule state
         self.congestion.reset();
