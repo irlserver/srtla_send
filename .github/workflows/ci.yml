@@ -104,8 +104,6 @@ jobs:
     runs-on: ubuntu-latest
     # A hung namespace process must not hold a runner for the 6 h default.
     timeout-minutes: 30
-    # Remove once the job has been green on main for two weeks.
-    continue-on-error: true
     env:
       SRT_REF: 164d51bb24e258285d1a99c881b55af7e9a94894
       SRTLA_REF: 877dc16e36d3fef421f9cffd345b54a526020732
