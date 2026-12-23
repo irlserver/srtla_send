@@ -232,28 +232,29 @@ impl RttTracker {
         self.rtt_gradient_ms() > trip
     }
 
+    /// The smoothed RTT, 0 until the first sample.
+    ///
+    /// The filter overshoots on a sharp drop and can stay below zero for
+    /// several samples. An estimate under the lowest recent sample is never
+    /// right, so that sample is the floor.
     pub fn smooth_rtt_ms(&self) -> f64 {
-        // The 2-state Kalman filter can overshoot negative on a sharp high->low
-        // RTT transition; a negative RTT is meaningless and would leak into the
-        // selection/CC math, so clamp it. Callers that need to tell a never-measured
-        // link from a genuine ~0 already test `smooth_rtt <= 0.0`.
-        self.kalman_rtt.value().max(0.0)
-    }
-
-    pub fn raw_kalman_rtt_ms(&self) -> f64 {
-        self.kalman_rtt.value()
+        if self.kalman_rtt.is_initialized() {
+            self.kalman_rtt.value().max(self.rtt_min_fast_ms)
+        } else {
+            0.0
+        }
     }
 
     pub fn velocity(&self) -> f64 {
         self.kalman_rtt.velocity()
     }
 
+    /// The lowest recent sample, 0 until the first one.
     pub fn rejoin_rtt_ms(&self) -> f64 {
-        let smooth = self.smooth_rtt_ms();
-        if self.kalman_rtt.is_initialized() && self.rtt_min_fast_ms > 0.0 {
-            smooth.min(self.rtt_min_fast_ms)
+        if self.kalman_rtt.is_initialized() {
+            self.rtt_min_fast_ms
         } else {
-            smooth
+            0.0
         }
     }
 
@@ -552,5 +553,24 @@ mod tests {
             !tracker.waiting_for_keepalive_response,
             "the keepalive-wait flag must be cleared after a rejected reply"
         );
+    }
+
+    #[test]
+    fn a_sharp_drop_never_reads_as_unmeasured() {
+        for (high, low) in [(300, 50), (1_000, 50), (3_000, 60)] {
+            let mut tracker = RttTracker::default();
+            assert_eq!(tracker.smooth_rtt_ms(), 0.0);
+            for i in 0..20 {
+                tracker.update_estimate(high, T0 + i * 3_000);
+            }
+            for i in 20..50 {
+                tracker.update_estimate(low, T0 + i * 3_000);
+                assert!(
+                    tracker.smooth_rtt_ms() >= low as f64,
+                    "{high} -> {low} ms: {}",
+                    tracker.smooth_rtt_ms()
+                );
+            }
+        }
     }
 }

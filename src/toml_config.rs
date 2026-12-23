@@ -22,6 +22,7 @@ pub struct TomlConfig {
     pub stall_min_in_flight: Option<i32>,
     pub stall_ack_stale_ms: Option<u64>,
     pub conn_timeout_ms: Option<u64>,
+    pub no_rehome: Option<bool>,
     pub listen_addr: Option<std::net::IpAddr>,
 }
 

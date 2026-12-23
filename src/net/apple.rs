@@ -81,7 +81,10 @@ impl AppleInterfaceBinder {
 
 impl UplinkBinder for AppleInterfaceBinder {
     fn bind(&self, sock: &Socket, ip: IpAddr) -> Result<()> {
-        let ifname = match self.overrides.get(&ip) {
+        let host_name = self.overrides.get(&ip);
+        // An IPv4-mapped source gets an IPv4 socket (see `create_uplink_socket`).
+        let ip = ip.to_canonical();
+        let ifname = match host_name {
             Some(name) => name.clone(),
             None => interface_name_for_ip(ip)
                 .with_context(|| format!("no interface carries uplink address {ip}"))?,

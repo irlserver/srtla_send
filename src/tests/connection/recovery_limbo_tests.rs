@@ -25,18 +25,14 @@ mod tests {
     ) -> srtla_core::connection::SrtlaIncoming {
         let mut reg = SrtlaRegistrationManager::new();
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (instant_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         process_uplink_packet(
             conn,
             &mut reg,
             &listener,
-            &instant_tx,
             None,
             &mut ClientDedup::new(),
             data,
         )
-        .await
-        .unwrap()
     }
 
     fn srt_ack() -> Vec<u8> {

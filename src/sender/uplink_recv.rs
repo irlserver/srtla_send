@@ -1,6 +1,5 @@
 use std::net::SocketAddr;
 
-use anyhow::Result;
 use smallvec::SmallVec;
 use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::{RegistrationEvent, SrtlaRegistrationManager};
@@ -10,55 +9,60 @@ use tracing::debug;
 
 use super::client_dedup::ClientDedup;
 
+/// Send one datagram to the local SRT client without waiting. The event loop
+/// serves every uplink, so a client that does not read must not hold it up. A
+/// full socket buffer drops the datagram, as UDP does, and SRT repeats what it
+/// needs.
+pub(super) fn forward_to_client(listener: &UdpSocket, data: &[u8], client: SocketAddr) {
+    if let Err(e) = listener.try_send_to(data, client) {
+        debug!("could not forward a packet to the SRT client: {e}");
+    }
+}
+
 /// Process one received uplink datagram.
 ///
 /// Updates the connection's protocol state and accumulates the receive-side
 /// effects (forward-to-client bytes, ACK/NAK/SRTLA-ACK sequence numbers, a due
 /// registration) into a [`SrtlaIncoming`]. The one piece of
-/// inline I/O it keeps is the latency-critical ACK fast-path: forwarding an SRT
-/// ACK straight to the downstream client rather than paying a channel hop.
+/// inline I/O it keeps is forwarding an SRT ACK straight to the client.
 /// `client_dedup` decides which ACK and NAK copies reach the client at all;
 /// the ACK/NAK sequence numbers are reported for every copy regardless.
 ///
 /// This used to be an inherent `impl SrtlaConnection` method; it lives in the
 /// shell now so the connection type owns no receive-side socket. It still takes
-/// the downstream client socket (`local_listener`) and the instant-forward
-/// channel by reference — both are shell-owned, not connection state.
+/// the downstream client socket (`local_listener`) by reference, because that is
+/// shell-owned, not connection state.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn process_uplink_packet(
+pub fn process_uplink_packet(
     conn: &mut SrtlaConnection,
     reg: &mut SrtlaRegistrationManager,
     local_listener: &UdpSocket,
-    instant_forwarder: &tokio::sync::mpsc::UnboundedSender<(SocketAddr, SmallVec<u8, 64>)>,
     client_addr: Option<SocketAddr>,
     client_dedup: &mut ClientDedup,
     data: &[u8],
-) -> Result<SrtlaIncoming> {
+) -> SrtlaIncoming {
     process_uplink_packet_at(
         conn,
         reg,
         local_listener,
-        instant_forwarder,
         client_addr,
         client_dedup,
         data,
         srtla_core::utils::now_ms(),
     )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_uplink_packet_at(
+pub(crate) fn process_uplink_packet_at(
     conn: &mut SrtlaConnection,
     reg: &mut SrtlaRegistrationManager,
     local_listener: &UdpSocket,
-    instant_forwarder: &tokio::sync::mpsc::UnboundedSender<(SocketAddr, SmallVec<u8, 64>)>,
     client_addr: Option<SocketAddr>,
     client_dedup: &mut ClientDedup,
     data: &[u8],
     now: u64,
-) -> Result<SrtlaIncoming> {
+) -> SrtlaIncoming {
     let mut incoming = SrtlaIncoming {
         read_any: true,
         ..Default::default()
@@ -82,7 +86,7 @@ pub(crate) async fn process_uplink_packet_at(
                 }
                 RegistrationEvent::Ignored => {}
             }
-            return Ok(incoming);
+            return incoming;
         }
 
         conn.note_packet_received(now);
@@ -93,19 +97,11 @@ pub(crate) async fn process_uplink_packet_at(
             }
             // The ACK goes to the client here only, never through
             // `forward_to_client`: libsrt answers each ACK it reads with an
-            // ACKACK on the bonded uplinks. Try a synchronous send first
-            // (avoids a task context switch) and fall back to the channel only
-            // if the socket would block.
+            // ACKACK on the bonded uplinks.
             if let Some(addr) = client_addr
                 && client_dedup.should_forward_ack(data, now)
             {
-                match local_listener.try_send_to(data, addr) {
-                    Ok(_) => {}
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let _ = instant_forwarder.send((addr, SmallVec::from_slice_copy(data)));
-                    }
-                    Err(_) => {}
-                }
+                forward_to_client(local_listener, data, addr);
             }
         } else if pt == SRT_TYPE_NAK {
             let nak_list = ControlPacket::parse_srt_nak(data);
@@ -161,5 +157,5 @@ pub(crate) async fn process_uplink_packet_at(
                 .push(SmallVec::from_slice_copy(data));
         }
     }
-    Ok(incoming)
+    incoming
 }

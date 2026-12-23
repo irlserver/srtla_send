@@ -31,9 +31,15 @@ pub const RECEIVER_ACK_INTERVAL_PACKETS: u32 = 10;
 /// and several SRTLA ACKs in a row going missing. With fewer, a link carrying
 /// 15 to 30 packets/s with a few percent loss on both links could be held out
 /// on one lost echo and two lost ACKs, because at that rate the count and the
-/// floor are reached at about the same time. A dead link is not caught later
-/// at higher rates: the retransmits routed to it fill the count quickly.
+/// floor are reached at about the same time. A dead link fills the count
+/// sooner, because each loss it causes counts too (see [`STALL_LOSS_WEIGHT`]).
 pub const STALL_MIN_UNPROVEN_SENDS: u32 = 5 * RECEIVER_ACK_INTERVAL_PACKETS;
+
+/// How many more unproven sends a reported loss counts as, on a link that has
+/// proven nothing since. A dead link loses every packet and a live one a few
+/// percent, so this mostly speeds up the dead one. At 4, live links with 15 %
+/// loss and 20 packets/s were held out again and again.
+pub const STALL_LOSS_WEIGHT: u32 = 2;
 
 /// Floor (ms) on the staleness window for the unproven-send arm of the stall
 /// signal: one keepalive period plus half of one.

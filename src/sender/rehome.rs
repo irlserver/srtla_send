@@ -565,8 +565,7 @@ mod tests {
             5000,
             &binder,
             &mut bond.conn_io,
-        )
-        .await;
+        );
         assert_eq!(added.len(), 1);
         let v6_id = added[0].conn_id;
         bond.connections.extend(added);

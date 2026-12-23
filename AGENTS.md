@@ -274,6 +274,27 @@ Loopback never fills a send buffer. The unit tests cover the queue through the
 `send` closure of `SrtlaConnection::flush_batch`, but a real stall shows only on
 Linux with a rate limit (`tc`) on the uplink.
 
+### Resends go over another link
+
+In enhanced mode an SRT resend never takes the link that carried the packet the
+last time, if another usable link exists (`priority::select_resend_idx`). The
+encoder resends what the receiver reported as lost, and a link that has just died
+looks as good as before until the stall guard holds it out.
+
+- **It does not wait for proof that the link is bad.** The rule therefore also
+  covers a link that passes keepalives and drops data, and one that gets more
+  than it can carry. In the simulator those lost hundreds of packets at 700 ms
+  latency, and a cut at 200 ms lost over 100.
+- **A link over its in-flight cap still takes a resend.** One more packet costs
+  that link less than losing the same packet again.
+- **A reported loss counts against the link that caused it**
+  (`STALL_LOSS_WEIGHT`). Its resends used to fill the count of unproven sends,
+  and without them a dead link would be found later.
+- **Classic mode schedules a resend like any packet**, as `srtla_send.c` does.
+
+A latched link also stays held out while the only other link pauses for a moment.
+A silence pull is the opposite: it ends when no healthy link is left.
+
 ### Reconnect pacing
 
 `ReconnectionState` in `srtla-core` paces the socket rebuilds of a timed-out link.
@@ -340,7 +361,8 @@ uplink to the new address together and re-register from scratch.
   as IPv4 and gets an IPv4 socket. Startup resolves the receiver once
   and every uplink picks from that answer. A reload reuses the address the bond
   is pinned to in each family and looks up only a family the bond lacks (once
-  per reload, under the re-home timeout). Re-home picks from its fresh answer.
+  per reload, beside the event loop, so a slow resolver does not stop the
+  stream). Re-home picks from its fresh answer.
   A dual-stack receiver's A and AAAA records must reach the same receiver
   group; reachability is not tested. An uplink whose family a re-home
   answer no longer offers is dropped from the bond until an IP-list reload

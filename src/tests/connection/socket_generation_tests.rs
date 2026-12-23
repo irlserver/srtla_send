@@ -5,15 +5,12 @@
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use smallvec::SmallVec;
     use srtla_core::registration::SrtlaRegistrationManager;
     use srtla_core::test_helpers::{create_test_connection, create_test_connections};
     use srtla_core::utils::now_ms;
     use srtla_protocol::{RegPacket, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG3, SrtlaAck};
     use tokio::net::UdpSocket;
-    use tokio::sync::mpsc::unbounded_channel;
 
     use crate::config::DynamicConfig;
     use crate::sender::{ClientDedup, SequenceTracker, UplinkPacket, handle_uplink_packet};
@@ -27,7 +24,6 @@ mod tests {
         let conn_io = create_test_conn_io_map(&connections);
         let live_generation = conn_io[&conn_id].socket.generation();
         let mut reg = SrtlaRegistrationManager::new();
-        let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seq_tracker = SequenceTracker::new();
@@ -46,15 +42,13 @@ mod tests {
                 &mut connections,
                 &conn_io,
                 &mut reg,
-                &instant_tx,
                 &mut dedup,
                 None,
                 &listener,
                 &seq_tracker,
                 &config.snapshot(),
                 &config,
-            )
-            .await;
+            );
             assert_eq!(
                 connections[0].connected, registers,
                 "generation {generation} (live socket {live_generation})"
@@ -69,7 +63,6 @@ mod tests {
         let mut connections = create_test_connections(2).await;
         let conn_io = create_test_conn_io_map(&connections);
         let mut reg = SrtlaRegistrationManager::new();
-        let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let config = DynamicConfig::new();
@@ -94,15 +87,13 @@ mod tests {
                 &mut connections,
                 &conn_io,
                 &mut reg,
-                &instant_tx,
                 &mut dedup,
                 None,
                 &listener,
                 &SequenceTracker::new(),
                 &config.snapshot(),
                 &config,
-            )
-            .await;
+            );
             for conn in &connections {
                 assert_eq!(conn.connected, registered);
                 assert_eq!(conn.in_flight_packets, i32::from(registered));
@@ -121,7 +112,6 @@ mod tests {
         let conn_io = create_test_conn_io_map(&connections);
         let live_generation = conn_io[&conn_id].socket.generation();
         let mut reg = SrtlaRegistrationManager::new();
-        let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seq_tracker = SequenceTracker::new();
@@ -151,15 +141,13 @@ mod tests {
                 &mut connections,
                 &conn_io,
                 &mut reg,
-                &instant_tx,
                 &mut dedup,
                 None,
                 &listener,
                 &seq_tracker,
                 &config.snapshot(),
                 &config,
-            )
-            .await;
+            );
             assert_eq!(
                 connections[0].unproven_sends == 0,
                 proves,
@@ -179,7 +167,6 @@ mod tests {
             let mut reg = SrtlaRegistrationManager::new();
             let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let config = DynamicConfig::new();
-            let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
             reg.set_active_connections(counted_at_tick);
             for conn in connections.iter_mut() {
                 conn.connected = true;
@@ -195,15 +182,13 @@ mod tests {
                 &mut connections,
                 &conn_io,
                 &mut reg,
-                &instant_tx,
                 &mut ClientDedup::new(),
                 None,
                 &listener,
                 &SequenceTracker::new(),
                 &config.snapshot(),
                 &config,
-            )
-            .await;
+            );
             assert_eq!(reg.active_connections() == 0, starts);
             assert_eq!(reg.is_answer_due(conn_id, now_ms()), starts);
         }

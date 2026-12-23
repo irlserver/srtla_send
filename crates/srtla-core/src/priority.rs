@@ -211,6 +211,28 @@ pub fn select_best_path_override_idx(
     select_best_quality_idx(conns, now_ms)
 }
 
+/// The best link other than `lost_on` for a packet that `lost_on` lost, or
+/// `None` if no other link may carry it.
+///
+/// The encoder resends what the receiver reported as lost. A link that has just
+/// died still looks as good as before, so without this rule its resends go into
+/// it again until the stall guard notices, and at a short SRT latency they are
+/// then too late. A link over its in-flight cap still counts here: one more
+/// packet costs it less than a second loss of the same packet costs the viewer.
+pub fn select_resend_idx(
+    conns: &[crate::connection::SrtlaConnection],
+    lost_on: usize,
+    now_ms: u64,
+) -> Option<usize> {
+    conns
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| *i != lost_on && c.is_eligible_for_priority_override(now_ms))
+        .map(|(i, c)| (i, c.effective_base_score(now_ms)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +480,25 @@ mod tests {
         // never-empty-the-pool guarantees. The override must not invent a
         // carrier here.
         assert_eq!(select_best_quality_idx(&conns, now), None);
+    }
+
+    #[test]
+    fn a_resend_goes_to_the_best_other_link() {
+        use crate::test_helpers::create_test_connections;
+        use crate::utils::now_ms;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(create_test_connections(3));
+        let now = now_ms();
+        conns[0].in_flight_packets = 0;
+        conns[1].in_flight_packets = 20;
+        conns[2].in_flight_packets = 5;
+        assert_eq!(select_resend_idx(&conns, 0, now), Some(2));
+
+        conns[2].stall_gated = true;
+        assert_eq!(select_resend_idx(&conns, 0, now), Some(1));
+
+        conns[1].connected = false;
+        assert_eq!(select_resend_idx(&conns, 0, now), None);
     }
 }
