@@ -48,19 +48,15 @@ mod tests {
         let mut conns = create_test_connections(1).await;
         let mut reg = SrtlaRegistrationManager::new();
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (instant_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
         let incoming = process_uplink_packet(
             &mut conns[0],
             &mut reg,
             &listener,
-            &instant_tx,
             None,
             &mut ClientDedup::new(),
             data,
-        )
-        .await
-        .unwrap();
+        );
 
         (
             incoming.negotiated_latency_ms,

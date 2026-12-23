@@ -14,7 +14,6 @@ mod uplink_recv;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 pub(crate) use client_dedup::ClientDedup;
@@ -22,6 +21,7 @@ use client_pin::ClientPin;
 // Re-export connection management functions for tests
 pub use connections::{
     apply_connection_changes, apply_link_weights, create_connections_from_ips, recover_connection,
+    reload_lookup,
 };
 // Re-export public items used by tests
 pub use housekeeping::GLOBAL_TIMEOUT_MS;
@@ -64,6 +64,8 @@ pub(crate) use uplink_recv::process_uplink_packet;
 
 use crate::config::DynamicConfig;
 pub use crate::net::ReceiverResolver;
+#[cfg(unix)]
+use crate::net::ResolveFuture;
 // Scripted resolver seam for tests that drive the re-home trigger policy.
 #[cfg(any(test, feature = "test-internals"))]
 pub use crate::net::StubResolver;
@@ -124,7 +126,7 @@ pub async fn run_sender_with_config(
         );
     }
 
-    let (ips, weights) = read_weighted_ip_list(ips_file).await?;
+    let (ips, weights) = read_weighted_ip_list(ips_file)?;
     debug!("uplink IPs loaded: {}", describe_weights(&ips, &weights));
     if ips.is_empty() {
         return Err(anyhow!("no IPs in list: {}", ips_file));
@@ -146,8 +148,7 @@ pub async fn run_sender_with_config(
         receiver_port,
         &binder,
         &mut conn_io,
-    )
-    .await;
+    );
     if connections.is_empty() {
         return Err(anyhow!("no uplinks available"));
     }
@@ -157,23 +158,6 @@ pub async fn run_sender_with_config(
     let (packet_tx, mut packet_rx) = create_uplink_channel();
     let mut reader_handles: HashMap<ConnectionId, ReaderHandle> = HashMap::new();
     sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-
-    // Create instant ACK forwarding channel (sends client addr with packet)
-    let (instant_tx, mut instant_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
-
-    // Wrap local_listener in Arc for sharing
-    let local_listener = Arc::new(local_listener);
-
-    // Spawn instant forwarding task
-    {
-        let local_listener_clone = local_listener.clone();
-        tokio::spawn(async move {
-            while let Some((client_addr, ack_packet)) = instant_rx.recv().await {
-                let _ = local_listener_clone.send_to(&ack_packet, client_addr).await;
-            }
-        });
-    }
 
     let mut local_recv_buf = crate::net::RecvMmsgBuffer::new();
     let mut housekeeping_timer = time::interval_at(
@@ -208,6 +192,11 @@ pub async fn run_sender_with_config(
     // Per-link CC soft-cap controller. `cc_target_bps` feeds the soft-cap
     // multiplier and in-flight cap; `loss_degraded` feeds the loss gate.
     let mut link_cc_controller = srtla_core::selection::link_cc::LinkCcController::new();
+
+    // An IP list that waits for its receiver lookup. The lookup runs beside the
+    // event loop, because one that hangs would stop the stream.
+    #[cfg(unix)]
+    let mut pending_reload: Option<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>, ResolveFuture)> = None;
 
     // SIGTERM/SIGINT drive a graceful `Ok(())` return so the process exits 0
     // under a supervisor instead of dying to the default signal action.
@@ -284,15 +273,13 @@ pub async fn run_sender_with_config(
                                     &mut connections,
                                     &conn_io,
                                     &mut reg,
-                                    &instant_tx,
                                     &mut client_dedup,
                                     client_pin.addr(),
                                     &local_listener,
                                     &seq_tracker,
                                     &config_snap,
                                     &config,
-                                )
-                                .await;
+                                );
                             }
                             Ok(_) => {}
                             Err(e) => warn!("error reading local SRT: {}", e),
@@ -307,7 +294,6 @@ pub async fn run_sender_with_config(
                                 &mut connections,
                                 &conn_io,
                                 &mut reg,
-                                &instant_tx,
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
@@ -315,20 +301,19 @@ pub async fn run_sender_with_config(
                                 &config_snap,
                                 &config,
                                 now_ms,
-                            ).await;
+                            );
                             drain_packet_queue(
                                 &mut packet_rx,
                                 &mut connections,
                                 &conn_io,
                                 &mut reg,
-                                &instant_tx,
                                 &mut client_dedup,
                                 client_pin.addr(),
                                 &local_listener,
                                 &seq_tracker,
                                 &config_snap,
                                 &config,
-                            ).await;
+                            );
                         } else {
                             return Ok(());
                         }
@@ -402,15 +387,13 @@ pub async fn run_sender_with_config(
                             &mut connections,
                             &conn_io,
                             &mut reg,
-                            &instant_tx,
                             &mut client_dedup,
                             client_pin.addr(),
                             &local_listener,
                             &seq_tracker,
                             &config_snap,
                             &config,
-                        )
-                        .await;
+                        );
                     }
                     $($sighup_branch)*
                     _ = &mut batch_flush_sleep, if batch_flush_armed => {
@@ -441,23 +424,16 @@ pub async fn run_sender_with_config(
                             "ips file has an invalid entry starting at line {line}; applying valid IPs only"
                         );
                     }
-                    info!("applying uplink IPs: {}", describe_weights(&ips, &weights));
-                    apply_connection_changes(
-                        &mut connections,
-                        &mut conn_io,
+                    let lookup = reload_lookup(
+                        &connections,
+                        &conn_io,
                         &ips,
-                        &weights,
                         receiver_host,
                         receiver_port,
-                        &mut last_selected_idx,
-                        &mut seq_tracker,
-                        &binder,
                         &crate::net::DnsResolver,
-                        &mut reg,
-                    )
-                    .await;
-                    info!("connection changes applied successfully");
-                    sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
+                    );
+                    // A newer list replaces one that still waits.
+                    pending_reload = Some((ips, weights, lookup));
                 }
                 reload::IpReload::Refuse(reason) => {
                     warn!(
@@ -465,21 +441,27 @@ pub async fn run_sender_with_config(
                     );
                 }
             }
-            let config_snap = config.snapshot();
-            drain_packet_queue(
-                &mut packet_rx,
+        }
+        fresh = async { pending_reload.as_mut().unwrap().2.as_mut().await },
+            if pending_reload.is_some() =>
+        {
+            let (ips, weights, _) = pending_reload.take().unwrap();
+            info!("applying uplink IPs: {}", describe_weights(&ips, &weights));
+            apply_connection_changes(
                 &mut connections,
-                &conn_io,
+                &mut conn_io,
+                &ips,
+                &weights,
+                receiver_host,
+                receiver_port,
+                &mut last_selected_idx,
+                &mut seq_tracker,
+                &binder,
+                &fresh.unwrap_or_default(),
                 &mut reg,
-                &instant_tx,
-                &mut client_dedup,
-                client_pin.addr(),
-                &local_listener,
-                &seq_tracker,
-                &config_snap,
-                &config,
-            )
-            .await;
+            );
+            info!("connection changes applied successfully");
+            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
         }
         _ = sigterm.recv() => {
             info!("received SIGTERM - shutting down");
@@ -495,8 +477,8 @@ pub async fn run_sender_with_config(
     event_loop! {}
 }
 
-pub async fn read_ip_list(path: &str) -> Result<SmallVec<IpAddr, 4>> {
-    Ok(read_weighted_ip_list(path).await?.0)
+pub fn read_ip_list(path: &str) -> Result<SmallVec<IpAddr, 4>> {
+    Ok(read_weighted_ip_list(path)?.0)
 }
 
 /// `ip weight` pairs for a log line, e.g. `192.168.0.15 (weight 10), 192.168.0.2
@@ -515,7 +497,7 @@ fn describe_weights(ips: &[IpAddr], weights: &[u8]) -> String {
 
 /// [`read_ip_list`] plus the normalised operator weight of each IP (same
 /// order). An unweighted file yields all 1s.
-pub async fn read_weighted_ip_list(path: &str) -> Result<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>)> {
+pub fn read_weighted_ip_list(path: &str) -> Result<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>)> {
     let text = std::fs::read_to_string(Path::new(path)).context("read IPs file")?;
     // Shares the SIGHUP reload guard's parser so startup and reload agree on what
     // counts as a valid IP. At startup an empty or all-invalid file is tolerated

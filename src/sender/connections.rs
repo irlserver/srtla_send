@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +12,8 @@ use tracing::{debug, info, warn};
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIo, ConnIoMap};
 use crate::net::{
-    BatchUdpSocket, ReceiverResolver, UplinkBinder, create_uplink_socket, resolve_remote_all,
-    select_remote_for_source,
+    BatchUdpSocket, ReceiverResolver, ResolveFuture, UplinkBinder, create_uplink_socket,
+    resolve_remote_all, select_remote_for_source,
 };
 
 /// Send what this uplink needs to get registered, if anything.
@@ -43,8 +42,36 @@ pub(super) fn count_answered(
     reg.set_active_connections(connections.iter().filter(|c| c.is_answered(now)).count());
 }
 
+/// Look up the receiver for a reload to `new_ips`, if it needs that.
+///
+/// An added uplink joins the bond at the address the bond already uses in its
+/// family, because registration ties the bond to one receiver instance. Only a
+/// family the bond has no address in costs a lookup, at most one per reload.
+pub fn reload_lookup(
+    connections: &[SrtlaConnection],
+    conn_io: &ConnIoMap,
+    new_ips: &[IpAddr],
+    receiver_host: &str,
+    receiver_port: u16,
+    resolver: &dyn ReceiverResolver,
+) -> ResolveFuture {
+    let pinned = pinned_remotes(connections, conn_io);
+    if new_ips
+        .iter()
+        .all(|ip| select_remote_for_source(&pinned, *ip).is_ok())
+    {
+        return Box::pin(std::future::ready(None));
+    }
+    resolver.resolve(receiver_host.to_string(), receiver_port)
+}
+
+/// Apply a reloaded IP list. `fresh` is the answer to [`reload_lookup`]. It
+/// counts only for a family that no uplink has an address in.
+///
+/// If none of the listed IPs can carry an uplink, the current ones stay, like
+/// for a list without a valid IP.
 #[allow(clippy::too_many_arguments)]
-pub async fn apply_connection_changes(
+pub fn apply_connection_changes(
     connections: &mut SmallVec<SrtlaConnection, 4>,
     conn_io: &mut ConnIoMap,
     new_ips: &[IpAddr],
@@ -54,38 +81,55 @@ pub async fn apply_connection_changes(
     last_selected_idx: &mut Option<usize>,
     seq_tracker: &mut SequenceTracker,
     binder: &Arc<dyn UplinkBinder>,
-    resolver: &dyn ReceiverResolver,
+    fresh: &[SocketAddr],
     reg: &mut SrtlaRegistrationManager,
 ) {
-    // Taken before stale links are removed, so a reload that replaces every IP
-    // still dials the receiver instance the bond is registered with.
-    let pinned = pinned_remotes(connections, conn_io);
-    let current_labels: HashSet<String> = connections.iter().map(|c| c.label.clone()).collect();
-    let desired_labels: HashSet<String> = new_ips
+    let label = |ip: &IpAddr| uplink_label(receiver_host, receiver_port, *ip);
+    let mut answers = pinned_remotes(connections, conn_io);
+    let pinned = answers.len();
+    for addr in fresh {
+        if select_remote_for_source(&answers[..pinned], addr.ip()).is_err() {
+            answers.push(*addr);
+        }
+    }
+
+    let mut added_ips: SmallVec<IpAddr, 4> = SmallVec::new();
+    for ip in new_ips {
+        if !added_ips.contains(ip) && !connections.iter().any(|c| c.label == label(ip)) {
+            added_ips.push(*ip);
+        }
+    }
+    let added_weights: SmallVec<u8, 4> = added_ips
         .iter()
-        .map(|ip| format!("{}:{} via {}", receiver_host, receiver_port, ip))
+        .map(|ip| weight_for(new_ips, new_weights, *ip))
         .collect();
+    let mut added = create_connections_from_ips(
+        &added_ips,
+        &added_weights,
+        &answers,
+        receiver_host,
+        receiver_port,
+        binder,
+        conn_io,
+    );
 
-    // Remove stale connections
-    let old_len = connections.len();
-    let removed_conn_ids: Vec<u64> = connections
-        .iter()
-        .filter(|c| !desired_labels.contains(&c.label))
-        .map(|c| c.conn_id)
-        .collect();
+    let (kept, removed): (SmallVec<_, 4>, SmallVec<_, 4>) = connections
+        .drain(..)
+        .partition(|c| new_ips.iter().any(|ip| c.label == label(ip)));
+    *connections = kept;
+    if connections.is_empty() && added.is_empty() {
+        warn!("none of the reloaded IPs can carry an uplink; keeping the current ones");
+        *connections = removed;
+        return;
+    }
 
-    connections.retain(|c| desired_labels.contains(&c.label));
-
-    // If connections were removed, reset selection state and clean up sequence tracker
-    if connections.len() != old_len {
-        info!("removed {} stale connections", old_len - connections.len());
+    if !removed.is_empty() {
+        info!("removed {} stale connections", removed.len());
         *last_selected_idx = None;
-
-        // Remove entries for removed connections from the ring buffer and drop
-        // their I/O half. Keyed by the stable conn_id, so this stays correct no
-        // matter how `retain` shuffled the connections vec's indices.
-        reg.forget_connections(&removed_conn_ids);
-        for conn_id in removed_conn_ids {
+        // Keyed by the stable conn_id, so this does not depend on positions.
+        let removed_ids: SmallVec<u64, 4> = removed.iter().map(|c| c.conn_id).collect();
+        reg.forget_connections(&removed_ids);
+        for conn_id in removed_ids {
             seq_tracker.remove_connection(conn_id);
             conn_io.remove(&conn_id);
         }
@@ -94,87 +138,18 @@ pub async fn apply_connection_changes(
     // Weight changes on the links that stay (a reload may only re-weight).
     apply_link_weights(connections, new_ips, new_weights);
 
-    // Add new connections
-    let mut seen = HashSet::<IpAddr>::new();
-    let (new_ips_needed, new_weights_needed): (SmallVec<IpAddr, 4>, SmallVec<u8, 4>) = new_ips
-        .iter()
-        .copied()
-        .filter(|ip| seen.insert(*ip))
-        .filter(|ip| {
-            let label = format!("{}:{} via {}", receiver_host, receiver_port, ip);
-            !current_labels.contains(&label)
-        })
-        .map(|ip| (ip, weight_for(new_ips, new_weights, ip)))
-        .unzip();
-
-    if !new_ips_needed.is_empty() {
-        let answers = reload_answers(
-            &pinned,
-            &new_ips_needed,
-            resolver,
-            receiver_host,
-            receiver_port,
-        )
-        .await;
-        let mut new_connections = create_connections_from_ips(
-            &new_ips_needed,
-            &new_weights_needed,
-            &answers,
-            receiver_host,
-            receiver_port,
-            binder,
-            conn_io,
-        )
-        .await;
-        let added_count = new_connections.len();
-        for conn in new_connections.iter() {
-            send_registration(conn, conn_io, reg);
-        }
-        connections.append(&mut new_connections);
-
-        if added_count > 0 {
-            info!("added {} new connections", added_count);
-        } else {
-            warn!(
-                "failed to add any new connections (attempted {})",
-                new_ips_needed.len()
-            );
-        }
+    for conn in added.iter() {
+        send_registration(conn, conn_io, reg);
     }
+    if added.len() < added_ips.len() {
+        warn!("added {} of {} new uplinks", added.len(), added_ips.len());
+    }
+    connections.append(&mut added);
 }
 
-/// Receiver addresses for the uplinks a reload adds.
-///
-/// An added uplink joins the bond at the address the bond already uses in its
-/// family, because registration ties the bond to one receiver instance. Only a
-/// family the bond has no address in costs a lookup, at most one per reload.
-/// A fresh answer contributes only addresses in such families. If the lookup
-/// fails, those uplinks are not dialed.
-async fn reload_answers(
-    pinned: &[SocketAddr],
-    added: &[IpAddr],
-    resolver: &dyn ReceiverResolver,
-    receiver_host: &str,
-    receiver_port: u16,
-) -> SmallVec<SocketAddr, 4> {
-    let mut answers: SmallVec<SocketAddr, 4> = pinned.iter().copied().collect();
-    if added
-        .iter()
-        .all(|ip| select_remote_for_source(pinned, *ip).is_ok())
-    {
-        return answers;
-    }
-    if let Some(fresh) = resolver
-        .resolve(receiver_host.to_string(), receiver_port)
-        .await
-    {
-        answers.extend(
-            fresh
-                .into_iter()
-                .filter(|addr| select_remote_for_source(pinned, addr.ip()).is_err()),
-        );
-    }
-    answers
+/// What identifies an uplink across reloads.
+fn uplink_label(receiver_host: &str, receiver_port: u16, ip: IpAddr) -> String {
+    format!("{receiver_host}:{receiver_port} via {ip}")
 }
 
 /// Operator weight for `ip` from the parallel `ips`/`weights` lists (first
@@ -201,7 +176,7 @@ pub fn apply_link_weights(connections: &mut [SrtlaConnection], ips: &[IpAddr], w
     }
 }
 
-pub async fn create_connections_from_ips(
+pub fn create_connections_from_ips(
     ips: &[IpAddr],
     weights: &[u8],
     answers: &[SocketAddr],
@@ -250,7 +225,7 @@ fn connect_uplink(
     let socket = Arc::new(BatchUdpSocket::new(sock, remote)?);
 
     let conn_id = rand::rng().next_u64();
-    let label = format!("{}:{} via {}", receiver_host, receiver_port, ip);
+    let label = uplink_label(receiver_host, receiver_port, ip);
     let conn = SrtlaConnection::new_registering(conn_id, label, ip, now_ms());
     let io = ConnIo {
         socket,
@@ -557,6 +532,15 @@ mod tests {
         use crate::net::SourceIpBinder;
 
         let binder: Arc<dyn UplinkBinder> = Arc::new(SourceIpBinder);
+        let fresh = reload_lookup(
+            connections,
+            conn_io,
+            new_ips,
+            RELOAD_HOST,
+            RELOAD_PORT,
+            resolver,
+        )
+        .await;
         apply_connection_changes(
             connections,
             conn_io,
@@ -567,10 +551,9 @@ mod tests {
             &mut None,
             &mut SequenceTracker::new(),
             &binder,
-            resolver,
+            &fresh.unwrap_or_default(),
             reg,
-        )
-        .await;
+        );
     }
 
     #[tokio::test]
@@ -645,6 +628,23 @@ mod tests {
                 .is_err(),
             "the answer brings a new id, and then every uplink sends it"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_to_unusable_ips_keeps_the_current_uplinks() {
+        let (mut connections, mut conn_io) = pinned_bond().await;
+        let ids: Vec<u64> = connections.iter().map(|c| c.conn_id).collect();
+        let resolver = crate::net::StubResolver::new(vec![]);
+        // TEST-NET-1, which no interface here has.
+        let unusable: IpAddr = "192.0.2.1".parse().unwrap();
+
+        reload(&mut connections, &mut conn_io, &[unusable], &*resolver).await;
+
+        assert_eq!(
+            connections.iter().map(|c| c.conn_id).collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(conn_io.len(), 2);
     }
 
     /// Nothing will answer a REG1 that the socket did not take.
@@ -788,8 +788,7 @@ mod tests {
                 9000,
                 &binder,
                 &mut io,
-            )
-            .await;
+            );
             assert_eq!(connections.len(), 1);
             assert_eq!(connections[0].local_ip, receiver.parse::<IpAddr>().unwrap());
             let remote = io[&connections[0].conn_id].remote;
@@ -816,8 +815,7 @@ mod tests {
 
         let mut io = ConnIoMap::new();
         let connections =
-            create_connections_from_ips(&[mapped], &[], &[v4], "127.0.0.1", 9000, &binder, &mut io)
-                .await;
+            create_connections_from_ips(&[mapped], &[], &[v4], "127.0.0.1", 9000, &binder, &mut io);
         assert_eq!(connections.len(), 1, "the mapped source must be dialed");
         let mut conn = connections.into_iter().next().unwrap();
         let entry = io.get_mut(&conn.conn_id).unwrap();
@@ -848,8 +846,7 @@ mod tests {
             at.port(),
             &binder,
             &mut io,
-        )
-        .await;
+        );
         assert_eq!(connections.len(), 1);
         assert_eq!(
             connections[0].local_ip, mapped,

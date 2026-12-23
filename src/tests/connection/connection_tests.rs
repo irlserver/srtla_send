@@ -1344,9 +1344,7 @@ mod tests {
             &seq_tracker,
             false,
             incoming,
-        )
-        .await
-        .unwrap();
+        );
 
         assert_eq!(conns[0].in_flight_packets, 1, "101 is still owed");
         let rtt = conns[0].get_smooth_rtt_ms();
@@ -1387,9 +1385,7 @@ mod tests {
             &seq_tracker,
             false,
             incoming,
-        )
-        .await
-        .unwrap();
+        );
         conns
     }
 

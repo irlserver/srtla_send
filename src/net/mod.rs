@@ -23,7 +23,7 @@ pub use socket::CallbackBinder;
 #[cfg(any(test, feature = "test-internals"))]
 pub use socket::StubResolver;
 pub use socket::{
-    DnsResolver, ReceiverResolver, ResolvedAddrs, SourceIpBinder, UplinkBinder,
+    DnsResolver, ReceiverResolver, ResolveFuture, ResolvedAddrs, SourceIpBinder, UplinkBinder,
     create_uplink_socket, resolve_remote_all, select_remote_for_source,
 };
 

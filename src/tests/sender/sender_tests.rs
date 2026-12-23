@@ -452,9 +452,7 @@ mod tests {
         writeln!(temp_file, "192.168.1.3").unwrap();
         writeln!(temp_file, "invalid-ip").unwrap(); // Invalid IP
 
-        let ips = read_ip_list(temp_file.path().to_str().unwrap())
-            .await
-            .unwrap();
+        let ips = read_ip_list(temp_file.path().to_str().unwrap()).unwrap();
 
         assert_eq!(ips.len(), 3);
         assert_eq!(ips[0], IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
@@ -466,15 +464,13 @@ mod tests {
     async fn test_read_ip_list_empty() {
         let temp_file = NamedTempFile::new().unwrap();
 
-        let ips = read_ip_list(temp_file.path().to_str().unwrap())
-            .await
-            .unwrap();
+        let ips = read_ip_list(temp_file.path().to_str().unwrap()).unwrap();
         assert!(ips.is_empty());
     }
 
     #[tokio::test]
     async fn test_read_ip_list_nonexistent() {
-        let result = read_ip_list("/nonexistent/file.txt").await;
+        let result = read_ip_list("/nonexistent/file.txt");
         assert!(result.is_err());
     }
 
@@ -487,7 +483,7 @@ mod tests {
         // New IPs that don't include all current connections
         let new_ips = vec![
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), // Keep first connection
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), // New IP
+            IpAddr::V4(Ipv4Addr::LOCALHOST),            // New IP
         ];
 
         let mut last_selected_idx = Some(1);
@@ -502,7 +498,8 @@ mod tests {
         // BatchUdpSocket::new registers with the Tokio reactor, so build the map
         // inside the runtime context.
         let mut conn_io = rt.block_on(async { create_test_conn_io_map(&connections) });
-        rt.block_on(apply_connection_changes(
+        let _in_runtime = rt.enter();
+        apply_connection_changes(
             &mut connections,
             &mut conn_io,
             &new_ips,
@@ -512,9 +509,9 @@ mod tests {
             &mut last_selected_idx,
             &mut seq_tracker,
             &binder,
-            &*crate::sender::StubResolver::new(vec![]),
+            &[],
             &mut SrtlaRegistrationManager::new(),
-        ));
+        );
 
         // Should have removed some connections
         assert!(connections.len() < initial_count);
@@ -537,7 +534,7 @@ mod tests {
         // removes all three.
         let new_ips = vec![
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
         ];
 
         let mut last_selected_idx = Some(1);
@@ -552,7 +549,8 @@ mod tests {
         // BatchUdpSocket::new registers with the Tokio reactor, so build the map
         // inside the runtime context.
         let mut conn_io = rt.block_on(async { create_test_conn_io_map(&connections) });
-        rt.block_on(apply_connection_changes(
+        let _in_runtime = rt.enter();
+        apply_connection_changes(
             &mut connections,
             &mut conn_io,
             &new_ips,
@@ -562,9 +560,9 @@ mod tests {
             &mut last_selected_idx,
             &mut seq_tracker,
             &binder,
-            &*crate::sender::StubResolver::new(vec![]),
+            &[],
             &mut reg,
-        ));
+        );
 
         assert_eq!(reg.pending_reg2_conn(), None);
     }
@@ -638,8 +636,7 @@ mod tests {
             9999,
             &binder,
             &mut conn_io,
-        )
-        .await;
+        );
 
         // Connections may be empty due to connection failures, which is OK for testing
         assert!(connections.len() <= ips.len());

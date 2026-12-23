@@ -7,7 +7,6 @@
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
     use std::time::Duration;
 
     use smallvec::SmallVec;
@@ -16,15 +15,12 @@ mod tests {
     use srtla_core::test_helpers::create_test_connections;
     use srtla_protocol::*;
     use tokio::net::UdpSocket;
-    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use crate::config::DynamicConfig;
     use crate::sender::{
         ClientDedup, ConnIoMap, SequenceTracker, UplinkPacket, handle_uplink_packet,
         process_uplink_packet,
     };
-
-    type Instant = (SocketAddr, SmallVec<u8, 64>);
 
     /// A full SRT ACK: ACK number in the header, last acknowledged sequence as
     /// the first CIF word.
@@ -47,8 +43,6 @@ mod tests {
     struct Bond {
         connections: SmallVec<SrtlaConnection, 4>,
         reg: SrtlaRegistrationManager,
-        instant_tx: UnboundedSender<Instant>,
-        instant_rx: UnboundedReceiver<Instant>,
         dedup: ClientDedup,
         listener: UdpSocket,
         client: UdpSocket,
@@ -58,21 +52,21 @@ mod tests {
 
     impl Bond {
         async fn new(links: usize) -> Self {
-            let (instant_tx, instant_rx) = unbounded_channel();
+            let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            // Tokio reports a new socket as not writable until it is polled.
+            listener.writable().await.unwrap();
             Self {
                 connections: create_test_connections(links).await,
                 reg: SrtlaRegistrationManager::new(),
-                instant_tx,
-                instant_rx,
                 dedup: ClientDedup::new(),
-                listener: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                listener,
                 client: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
                 seq_tracker: SequenceTracker::new(),
                 config: DynamicConfig::new(),
             }
         }
 
-        async fn receive_on(&mut self, link: usize, data: &[u8]) {
+        fn receive_on(&mut self, link: usize, data: &[u8]) {
             let packet = UplinkPacket {
                 conn_id: self.connections[link].conn_id,
                 generation: 0,
@@ -84,19 +78,16 @@ mod tests {
                 &mut self.connections,
                 &ConnIoMap::new(),
                 &mut self.reg,
-                &self.instant_tx,
                 &mut self.dedup,
                 Some(client_addr),
                 &self.listener,
                 &self.seq_tracker,
                 &self.config.snapshot(),
                 &self.config,
-            )
-            .await;
+            );
         }
 
-        /// Everything that reached the client, by socket or by the
-        /// would-block channel.
+        /// Everything that reached the client.
         async fn delivered(&mut self) -> Vec<Vec<u8>> {
             let mut out = Vec::new();
             let mut buf = [0u8; 1500];
@@ -104,9 +95,6 @@ mod tests {
                 tokio::time::timeout(Duration::from_millis(50), self.client.recv(&mut buf)).await
             {
                 out.push(buf[..n].to_vec());
-            }
-            while let Ok((_, pkt)) = self.instant_rx.try_recv() {
-                out.push(pkt.to_vec());
             }
             out
         }
@@ -116,7 +104,7 @@ mod tests {
     async fn one_ack_copy_reaches_the_client_once() {
         let mut bond = Bond::new(1).await;
         let ack = full_ack(1, 100);
-        bond.receive_on(0, &ack).await;
+        bond.receive_on(0, &ack);
         assert_eq!(bond.delivered().await, vec![ack]);
     }
 
@@ -125,7 +113,7 @@ mod tests {
         let mut bond = Bond::new(3).await;
         let ack = full_ack(1, 100);
         for link in 0..3 {
-            bond.receive_on(link, &ack).await;
+            bond.receive_on(link, &ack);
         }
         assert_eq!(bond.delivered().await, vec![ack]);
     }
@@ -136,10 +124,10 @@ mod tests {
         let first = full_ack(1, 100);
         let second = full_ack(2, 100);
         for link in 0..3 {
-            bond.receive_on(link, &first).await;
+            bond.receive_on(link, &first);
         }
         for link in 0..3 {
-            bond.receive_on(link, &second).await;
+            bond.receive_on(link, &second);
         }
         assert_eq!(bond.delivered().await, vec![first, second]);
     }
@@ -149,7 +137,7 @@ mod tests {
         let mut bond = Bond::new(3).await;
         let nak = nak(500);
         for link in 0..3 {
-            bond.receive_on(link, &nak).await;
+            bond.receive_on(link, &nak);
         }
         assert_eq!(bond.delivered().await, vec![nak]);
     }
@@ -160,7 +148,6 @@ mod tests {
         let mut reg = SrtlaRegistrationManager::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (instant_tx, _instant_rx) = unbounded_channel();
         let mut dedup = ClientDedup::new();
         let ack = full_ack(1, 100);
         let nak = nak(500);
@@ -172,13 +159,10 @@ mod tests {
                     conn,
                     &mut reg,
                     &listener,
-                    &instant_tx,
                     Some(client.local_addr().unwrap()),
                     &mut dedup,
                     pkt,
-                )
-                .await
-                .unwrap();
+                );
                 if pkt == &ack {
                     assert_eq!(incoming.ack_numbers.as_slice(), &[100]);
                 } else {

@@ -21,9 +21,7 @@ mod tests {
             read_any: true,
             ..Default::default()
         };
-        process_connection_events(link, conns, None, &listener, &seq_tracker, false, incoming)
-            .await
-            .unwrap();
+        process_connection_events(link, conns, None, &listener, &seq_tracker, false, incoming);
     }
 
     #[tokio::test]
@@ -94,14 +92,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_ack_queued_by_a_retired_socket_never_counts_in_the_new_epoch() {
-        use std::net::SocketAddr;
-
-        use smallvec::SmallVec;
         use srtla_core::registration::SrtlaRegistrationManager;
         use srtla_core::test_helpers::create_test_connection;
         use srtla_protocol::SrtlaAck;
         use tokio::net::UdpSocket;
-        use tokio::sync::mpsc::unbounded_channel;
 
         use crate::config::DynamicConfig;
         use crate::sender::{ClientDedup, UplinkPacket, handle_uplink_packet};
@@ -122,7 +116,6 @@ mod tests {
         let epoch = connections[0].srtla_ack_epoch();
 
         let mut reg = SrtlaRegistrationManager::new();
-        let (instant_tx, _instant_rx) = unbounded_channel::<(SocketAddr, SmallVec<u8, 64>)>();
         let mut dedup = ClientDedup::new();
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let seq_tracker = SequenceTracker::new();
@@ -140,15 +133,13 @@ mod tests {
                 &mut connections,
                 &conn_io,
                 &mut reg,
-                &instant_tx,
                 &mut dedup,
                 None,
                 &listener,
                 &seq_tracker,
                 &config.snapshot(),
                 &config,
-            )
-            .await;
+            );
             assert_eq!(
                 connections[0].srtla_ack_entries_total(),
                 entries,

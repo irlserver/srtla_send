@@ -1,14 +1,12 @@
 use std::net::SocketAddr;
 
-use anyhow::Result;
-use smallvec::SmallVec;
 use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_core::selection::select_connection_idx;
 use srtla_core::seq::srt_ack_last_acked;
 use srtla_protocol::{ControlPacket, SRTLA_TYPE_REG_NGP};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{debug, info, trace, warn};
 
 use super::client_dedup::ClientDedup;
@@ -17,10 +15,8 @@ use super::connections::{count_answered, recover_connection, send_registration};
 use super::no_link_log::{NoLinkLog, log_event};
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIoMap, UplinkPacket};
+use super::uplink_recv::forward_to_client;
 use crate::config::{ConfigSnapshot, DynamicConfig};
-
-/// Type alias for instant ACK forwarding: (client_addr, packet_data)
-pub type InstantForwarder = UnboundedSender<(SocketAddr, SmallVec<u8, 64>)>;
 
 /// Attribute a NAK to the uplink that sent the packet and hand it to that link.
 ///
@@ -163,7 +159,7 @@ pub(crate) fn apply_link_feedback(
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn process_connection_events(
+pub fn process_connection_events(
     idx: usize,
     connections: &mut [SrtlaConnection],
     last_client_addr: Option<SocketAddr>,
@@ -171,7 +167,7 @@ pub async fn process_connection_events(
     seq_tracker: &SequenceTracker,
     classic: bool,
     incoming: SrtlaIncoming,
-) -> Result<()> {
+) {
     process_connection_events_at(
         idx,
         connections,
@@ -181,12 +177,11 @@ pub async fn process_connection_events(
         classic,
         incoming,
         srtla_core::utils::now_ms(),
-    )
-    .await
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_connection_events_at(
+fn process_connection_events_at(
     idx: usize,
     connections: &mut [SrtlaConnection],
     last_client_addr: Option<SocketAddr>,
@@ -195,9 +190,9 @@ async fn process_connection_events_at(
     classic: bool,
     incoming: SrtlaIncoming,
     current_time_ms: u64,
-) -> Result<()> {
+) {
     if idx >= connections.len() {
-        return Ok(());
+        return;
     }
 
     if !incoming.read_any
@@ -206,7 +201,7 @@ async fn process_connection_events_at(
         && incoming.srtla_ack_numbers.is_empty()
         && incoming.forward_to_client.is_empty()
     {
-        return Ok(());
+        return;
     }
 
     apply_link_feedback(
@@ -220,21 +215,18 @@ async fn process_connection_events_at(
 
     if let Some(client) = last_client_addr {
         for pkt in incoming.forward_to_client.iter() {
-            let _ = local_listener.send_to(pkt, client).await;
+            forward_to_client(local_listener, pkt, client);
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_uplink_packet(
+pub fn handle_uplink_packet(
     packet: UplinkPacket,
     connections: &mut [SrtlaConnection],
     conn_io: &ConnIoMap,
     reg: &mut SrtlaRegistrationManager,
-    instant_tx: &InstantForwarder,
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
@@ -247,7 +239,6 @@ pub async fn handle_uplink_packet(
         connections,
         conn_io,
         reg,
-        instant_tx,
         client_dedup,
         last_client_addr,
         local_listener,
@@ -255,17 +246,15 @@ pub async fn handle_uplink_packet(
         config_snap,
         config,
         srtla_core::utils::now_ms(),
-    )
-    .await;
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_uplink_packet_at(
+pub(crate) fn handle_uplink_packet_at(
     packet: UplinkPacket,
     connections: &mut [SrtlaConnection],
     conn_io: &ConnIoMap,
     reg: &mut SrtlaRegistrationManager,
-    instant_tx: &InstantForwarder,
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
@@ -274,9 +263,6 @@ pub(crate) async fn handle_uplink_packet_at(
     config: &DynamicConfig,
     now_ms: u64,
 ) {
-    if packet.bytes.is_empty() {
-        return;
-    }
     // A datagram the link's previous socket queued before a rebuild belongs to
     // a peer the link no longer talks to. Counting it (a late REG3, say) would
     // credit the new socket's address with a registration it never made.
@@ -289,65 +275,52 @@ pub(crate) async fn handle_uplink_packet_at(
         );
         return;
     }
-    if let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) {
-        // Only now matters here. A link can go silent or be heard again, and a
-        // reload can remove it, since the last tick counted.
-        if ControlPacket::packet_type(&packet.bytes) == Some(SRTLA_TYPE_REG_NGP) {
-            count_answered(connections, reg, now_ms);
-        }
-        match super::uplink_recv::process_uplink_packet_at(
-            &mut connections[idx],
-            reg,
-            local_listener,
-            instant_tx,
-            last_client_addr,
-            client_dedup,
-            &packet.bytes,
-            now_ms,
-        )
-        .await
-        {
-            Ok(incoming) => {
-                if incoming.registration_due {
-                    for conn in connections.iter_mut() {
-                        // The receiver drops its payload until it registers again,
-                        // and nothing in flight will be acknowledged.
-                        if incoming.new_group && conn.connected {
-                            conn.mark_for_recovery();
-                        }
-                        send_registration(conn, conn_io, reg);
-                    }
-                }
-                // The SRT peer told us how deep its receive buffer is. That is
-                // the deadline every link is judged against, so it belongs on
-                // the shared config where the next `ConfigSnapshot` picks it up
-                // — not on the link that happened to carry the handshake.
-                if let Some(latency_ms) = incoming.negotiated_latency_ms
-                    && config.set_negotiated_latency_ms(latency_ms as u32)
-                {
-                    info!("SRT delivery budget is now {latency_ms}ms (from the peer's handshake)");
-                }
-                if let Err(err) = process_connection_events_at(
-                    idx,
-                    connections,
-                    last_client_addr,
-                    local_listener,
-                    seq_tracker,
-                    config_snap.mode.is_classic(),
-                    incoming,
-                    now_ms,
-                )
-                .await
-                {
-                    warn!("failed to apply uplink {} packet: {err}", packet.conn_id);
-                }
+    let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) else {
+        return;
+    };
+    // Only now matters here. A link can go silent or be heard again, and a reload
+    // can remove it, since the last tick counted.
+    if ControlPacket::packet_type(&packet.bytes) == Some(SRTLA_TYPE_REG_NGP) {
+        count_answered(connections, reg, now_ms);
+    }
+    let incoming = super::uplink_recv::process_uplink_packet_at(
+        &mut connections[idx],
+        reg,
+        local_listener,
+        last_client_addr,
+        client_dedup,
+        &packet.bytes,
+        now_ms,
+    );
+    if incoming.registration_due {
+        for conn in connections.iter_mut() {
+            // The receiver drops its payload until it registers again, and
+            // nothing in flight will be acknowledged.
+            if incoming.new_group && conn.connected {
+                conn.mark_for_recovery();
             }
-            Err(err) => warn!(
-                "failed to process packet for uplink {}: {}",
-                packet.conn_id, err
-            ),
+            send_registration(conn, conn_io, reg);
         }
     }
+    // The SRT peer told us how deep its receive buffer is. That is the deadline
+    // every link is judged against, so it belongs on the shared config where the
+    // next `ConfigSnapshot` picks it up, not on the link that happened to carry
+    // the handshake.
+    if let Some(latency_ms) = incoming.negotiated_latency_ms
+        && config.set_negotiated_latency_ms(latency_ms as u32)
+    {
+        info!("SRT delivery budget is now {latency_ms}ms (from the peer's handshake)");
+    }
+    process_connection_events_at(
+        idx,
+        connections,
+        last_client_addr,
+        local_listener,
+        seq_tracker,
+        config_snap.mode.is_classic(),
+        incoming,
+        now_ms,
+    );
 }
 
 /// Maximum number of packets to process per drain call.
@@ -356,12 +329,11 @@ pub(crate) async fn handle_uplink_packet_at(
 const MAX_DRAIN_PACKETS: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
-pub async fn drain_packet_queue(
+pub fn drain_packet_queue(
     packet_rx: &mut UnboundedReceiver<UplinkPacket>,
     connections: &mut [SrtlaConnection],
     conn_io: &ConnIoMap,
     reg: &mut SrtlaRegistrationManager,
-    instant_tx: &InstantForwarder,
     client_dedup: &mut ClientDedup,
     last_client_addr: Option<SocketAddr>,
     local_listener: &UdpSocket,
@@ -381,7 +353,6 @@ pub async fn drain_packet_queue(
                     connections,
                     conn_io,
                     reg,
-                    instant_tx,
                     client_dedup,
                     last_client_addr,
                     local_listener,
@@ -389,8 +360,7 @@ pub async fn drain_packet_queue(
                     config_snap,
                     config,
                     now_ms,
-                )
-                .await;
+                );
                 processed += 1;
             }
             Err(_) => break, // No more packets available

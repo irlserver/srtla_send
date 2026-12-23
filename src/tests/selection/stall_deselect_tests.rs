@@ -991,9 +991,7 @@ mod tests {
             &seq_tracker,
             false,
             incoming,
-        )
-        .await
-        .unwrap();
+        );
 
         assert!(
             conns[1].last_ack_or_rtt_sample_ms > 1,
@@ -1050,9 +1048,7 @@ mod tests {
             &seq_tracker,
             false,
             incoming,
-        )
-        .await
-        .unwrap();
+        );
 
         assert_eq!(
             conns[1].last_ack_or_rtt_sample_ms, 1,

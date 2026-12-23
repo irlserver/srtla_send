@@ -148,7 +148,7 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Addresses a receiver hostname currently answers with.
 pub type ResolvedAddrs = SmallVec<SocketAddr, 4>;
 
-type ResolveFuture = Pin<Box<dyn Future<Output = Option<ResolvedAddrs>> + Send>>;
+pub type ResolveFuture = Pin<Box<dyn Future<Output = Option<ResolvedAddrs>> + Send>>;
 
 /// Re-resolution of the receiver hostname, behind a seam so the reload and
 /// re-home trigger policies are testable without a live resolver.

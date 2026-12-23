@@ -340,7 +340,8 @@ uplink to the new address together and re-register from scratch.
   as IPv4 and gets an IPv4 socket. Startup resolves the receiver once
   and every uplink picks from that answer. A reload reuses the address the bond
   is pinned to in each family and looks up only a family the bond lacks (once
-  per reload, under the re-home timeout). Re-home picks from its fresh answer.
+  per reload, beside the event loop, so a slow resolver does not stop the
+  stream). Re-home picks from its fresh answer.
   A dual-stack receiver's A and AAAA records must reach the same receiver
   group; reachability is not tested. An uplink whose family a re-home
   answer no longer offers is dropped from the bond until an IP-list reload

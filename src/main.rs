@@ -160,6 +160,7 @@ impl Cli {
             stall_min_in_flight,
             stall_ack_stale_ms,
             conn_timeout_ms,
+            no_rehome,
             listen_addr,
         );
     }
@@ -184,8 +185,18 @@ fn warn_if_not_loopback(what: &str, addr: std::net::SocketAddr) {
 // and the uplink readers only hand it datagrams, so worker threads add a
 // cross-thread wake per received packet and no parallelism. On loopback that
 // hop cost close to half the process CPU.
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime waits for a DNS lookup that still runs, which can
+    // take longer than a supervisor waits after SIGTERM.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_target(false)
@@ -315,6 +326,7 @@ mod tests {
                 stall_min_in_flight = 64
                 stall_ack_stale_ms = 1500
                 conn_timeout_ms = 8000
+                no_rehome = true
             "#,
         );
         assert_eq!(cli.mode, SchedulingMode::Classic);
@@ -323,6 +335,7 @@ mod tests {
         assert_eq!(cli.stall_min_in_flight, 64);
         assert_eq!(cli.stall_ack_stale_ms, 1500);
         assert_eq!(cli.conn_timeout_ms, 8000);
+        assert!(cli.no_rehome);
     }
 
     #[test]

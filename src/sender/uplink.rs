@@ -87,17 +87,6 @@ pub fn spawn_reader(
                 }
                 Err(err) => {
                     warn!("{}: uplink recv error: {}", label, err);
-                    // Send empty packet to signal error to handler
-                    if packet_tx
-                        .send(UplinkPacket {
-                            conn_id,
-                            generation,
-                            bytes: SmallVec::new(),
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
                     // Pause before retrying to avoid CPU-intensive tight error loops.
                     // 100ms is long enough to prevent spinning but short enough to
                     // recover quickly when the error resolves.
