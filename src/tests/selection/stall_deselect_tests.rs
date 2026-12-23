@@ -302,6 +302,35 @@ mod tests {
         assert!(!c.stall_latched());
     }
 
+    #[test]
+    fn a_leftover_backlog_does_not_keep_a_healed_link_out() {
+        // A held-out link's only steady proof is one keepalive echo per second.
+        // On a short round trip the backlog counts as stalled after that same
+        // second, and packets nobody acknowledges stay in the backlog.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(create_test_connections(1));
+        let now = now_ms();
+        let c = &mut conns[0];
+        for i in 0..16 {
+            c.rtt.update_estimate(5, now - 1_600 + i * 100);
+        }
+        make_stalled(c, now);
+        c.update_stall_latch(now, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS);
+        assert!(c.stall_latched());
+
+        let healed = now + 100;
+        for t in healed..healed + 3_000 {
+            if (t - healed).is_multiple_of(1_010) {
+                c.last_ack_or_rtt_sample_ms = t;
+            }
+            c.update_stall_latch(t, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS);
+            if !c.stall_latched() {
+                return;
+            }
+        }
+        panic!("the link proved itself once a second and never came back");
+    }
+
     // --- Rejoin-dwell backoff (librist !375, 9dc8c406: a drained link always
     // satisfies the rejoin condition, so a fixed dwell oscillates forever) ---
 
