@@ -1,0 +1,35 @@
+src/net/batch_recv.rs
+  s_171118ba4188a5::t_be306b45e325a1 78-80,91,102,177-178,183,189,195-196,216-217,605-606,609-610,639-640,645-646,793-794,802,806,852-853,858,862,864
+src/net/mod.rs
+  s_171118ba4188a5::t_f0157e0f23a61f 15-16,64,76,80
+src/net/socket.rs
+  s_171118ba4188a5::t_6a876c1c140024 73-74
+src/sender/connections.rs
+  s_171118ba4188a5::t_4b9f36c639f8f6 29,225,269,286,655,855
+src/sender/housekeeping.rs
+  s_171118ba4188a5::t_83bd6629d62956 80
+src/sender/packet_handler.rs
+  s_171118ba4188a5::t_130cbd8f5d868e 17,667,673,728,748,754,787,816
+src/sender/rehome.rs
+  s_171118ba4188a5::t_8b3e58695ec628 324-325,678,682-683,699,706-715
+src/sender/uplink.rs
+  s_171118ba4188a5::t_4f3c09d4fd4cb6 19-20,24-25
+src/test_helpers.rs
+  s_171118ba4188a5::t_bf89d247e30cf7 31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fe20fb5b0d0608694b09588d57eb3c76c8574f5b",
+  "prompts": {},
+  "sessions": {
+    "s_171118ba4188a5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_171118ba4188a5",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
