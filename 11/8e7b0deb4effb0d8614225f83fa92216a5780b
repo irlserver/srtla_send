@@ -1,0 +1,19 @@
+Cargo.lock
+  s_0b03254d4a5bb3::t_78d5d93177c405 527,529,537,539,546,548,557,559
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "118e7b0deb4effb0d8614225f83fa92216a5780b",
+  "prompts": {},
+  "sessions": {
+    "s_0b03254d4a5bb3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_0b03254d4a5bb3",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
