@@ -1,324 +1,253 @@
 #[cfg(test)]
 mod tests {
-
     use srtla_core::connection::STARTUP_GRACE_MS;
-    use srtla_core::registration::*;
+    use srtla_core::registration::{RegistrationEvent, SrtlaRegistrationManager};
     use srtla_core::utils::now_ms;
     use srtla_protocol::*;
 
     use crate::test_helpers::create_test_connection;
 
-    #[test]
-    fn test_registration_manager_creation() {
-        let reg = SrtlaRegistrationManager::new();
+    const NGP: [u8; 2] = SRTLA_TYPE_REG_NGP.to_be_bytes();
+    const REG2_WAIT_MS: u64 = REG2_TIMEOUT * 1000;
+    const REG3_WAIT_MS: u64 = REG3_TIMEOUT * 1000;
 
-        assert_eq!(reg.active_connections(), 0);
-        assert!(!reg.has_connected());
-        assert!(!reg.broadcast_reg2_pending());
+    /// The receiver's REG2: our half of the id, and a half of its own.
+    fn reg2_answer(reg: &SrtlaRegistrationManager, receiver_half: u8) -> Vec<u8> {
+        let mut id = reg.srtla_id;
+        id[SRTLA_ID_LEN / 2..].fill(receiver_half);
+        RegPacket::reg2(&id).to_vec()
+    }
+
+    fn is_reg1(pkt: Option<[u8; SRTLA_TYPE_REG2_LEN]>) -> bool {
+        pkt.is_some_and(|p| ControlPacket::packet_type(&p) == Some(SRTLA_TYPE_REG1))
+    }
+
+    fn is_reg2(pkt: Option<[u8; SRTLA_TYPE_REG2_LEN]>) -> bool {
+        pkt.is_some_and(|p| ControlPacket::packet_type(&p) == Some(SRTLA_TYPE_REG2))
+    }
+
+    /// A manager whose REG1 on uplink `conn_id` is unanswered since `now`.
+    fn awaiting_reg2(conn_id: u64, now: u64) -> SrtlaRegistrationManager {
+        let mut reg = SrtlaRegistrationManager::new();
+        let event = reg.process_registration_packet(conn_id, &NGP, now);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
+        reg
+    }
+
+    #[test]
+    fn the_handshake_goes_reg2_ngp_reg1_reg2_reg3() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let first_half = reg.srtla_id[..SRTLA_ID_LEN / 2].to_vec();
+        assert!(is_reg2(reg.packet_for(1)) && is_reg2(reg.packet_for(2)));
+
+        // The first uplink to hear that there is no group asks for one. All REG2s
+        // left together, so it is the one with the lowest round trip.
+        let event = reg.process_registration_packet(2, &NGP, 1_000);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
+        assert!(is_reg1(reg.packet_for(2)));
+        assert_eq!(reg.packet_for(1), None, "its id is about to be replaced");
+        let event = reg.process_registration_packet(1, &NGP, 1_001);
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
+
+        // The new id goes out on every uplink at once.
+        let answer = reg2_answer(&reg, 0x5a);
+        let event = reg.process_registration_packet(2, &answer, 1_050);
+        assert_eq!(event, Some(RegistrationEvent::NewGroup));
+        for id in [1, 2] {
+            assert_eq!(reg.packet_for(id).unwrap()[..], answer[..]);
+            assert_eq!(
+                reg.process_registration_packet(id, &reg3_packet(), 1_100),
+                Some(RegistrationEvent::Reg3)
+            );
+        }
+        assert!(reg.has_connected());
+        assert_eq!(reg.srtla_id[..SRTLA_ID_LEN / 2], first_half[..]);
+    }
+
+    /// Some receiver may stay silent instead of answering REG_NGP. The first
+    /// uplink then asks for a group without having heard one.
+    #[test]
+    fn a_silent_receiver_gets_a_reg1_on_the_first_uplink() {
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.check_timeouts(&[1, 2], 1_000);
+        reg.check_timeouts(&[1, 2], 2_999);
+        assert!(is_reg2(reg.packet_for(1)));
+
+        reg.check_timeouts(&[1, 2], 3_000);
+        assert!(is_reg1(reg.packet_for(1)));
+        let answer = reg2_answer(&reg, 0x5a);
+        let event = reg.process_registration_packet(1, &answer, 3_050);
+        assert_eq!(event, Some(RegistrationEvent::NewGroup));
+        assert_eq!(reg.packet_for(2).unwrap()[..], answer[..]);
+    }
+
+    /// The first uplink may be a modem without coverage. Its REG1 must not keep the
+    /// others from registering.
+    #[test]
+    fn a_reg1_sent_without_an_answer_does_not_hold_up_the_other_uplinks() {
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.check_timeouts(&[1, 2], 1_000);
+        reg.check_timeouts(&[1, 2], 3_000);
+        assert!(is_reg1(reg.packet_for(1)));
+        assert!(is_reg2(reg.packet_for(2)));
+
+        let event = reg.process_registration_packet(2, &NGP, 3_100);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
+        assert!(is_reg1(reg.packet_for(2)));
+        assert_eq!(reg.packet_for(1), None);
+    }
+
+    /// Its first REG2 is answered after the REG1 left. A second REG1 would make the
+    /// receiver answer REG_ERR.
+    #[test]
+    fn a_late_first_answer_does_not_repeat_the_reg1() {
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.check_timeouts(&[1, 2], 1_000);
+        reg.check_timeouts(&[1, 2], 3_000);
+        assert!(is_reg1(reg.packet_for(1)));
+        let event = reg.process_registration_packet(1, &NGP, 3_100);
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
+        assert_eq!(reg.packet_for(1), None);
+    }
+
+    #[test]
+    fn no_reg1_goes_out_unasked_once_the_receiver_has_answered() {
+        let mut reg = awaiting_reg2(1, 1_000);
+        for now in (1_000..30_000).step_by(1_000) {
+            reg.check_timeouts(&[1, 2], now);
+        }
         assert_eq!(reg.pending_reg2_conn(), None);
-        assert_eq!(reg.reg1_target_conn(), None);
 
-        // ID should be randomly generated and non-zero
-        assert!(!reg.srtla_id().iter().all(|&b| b == 0));
+        reg.reset_for_rehome();
+        reg.check_timeouts(&[1, 2], 30_000);
+        reg.check_timeouts(&[1, 2], 32_000);
+        assert_eq!(reg.pending_reg2_conn(), Some(1), "a new receiver");
+    }
+
+    /// Every uplink asks with the old id when the receiver has lost the group. The
+    /// slower ones hear "no such group" after the new one exists.
+    #[test]
+    fn a_late_ngp_does_not_create_a_second_group() {
+        let mut reg = awaiting_reg2(1, 1_000);
+        let answer = reg2_answer(&reg, 0x5a);
+        reg.process_registration_packet(1, &answer, 1_050);
+        let _ = reg.packet_for(2);
+
+        let event = reg.process_registration_packet(2, &NGP, 1_300);
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
+        assert!(
+            reg.is_awaiting_reg3(2),
+            "it answers an older REG2 than the one whose REG3 is due"
+        );
+        assert_eq!(
+            reg.process_registration_packet(2, &reg3_packet(), 1_400),
+            Some(RegistrationEvent::Reg3)
+        );
+
+        // The receiver may lose the new group too.
+        let deadline = 1_050 + REG3_WAIT_MS;
+        let event = reg.process_registration_packet(2, &NGP, deadline - 1);
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
+        let event = reg.process_registration_packet(2, &NGP, deadline);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
     }
 
     #[test]
-    fn test_reg_ngp_handling() {
+    fn an_ngp_is_ignored_while_an_uplink_works() {
         let mut reg = SrtlaRegistrationManager::new();
+        reg.set_active_connections(1);
+        let event = reg.process_registration_packet(2, &NGP, 1_000);
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
 
-        // Create REG_NGP packet
-        let mut buf = vec![0u8; 4];
-        buf[0..2].copy_from_slice(&SRTLA_TYPE_REG_NGP.to_be_bytes());
-
-        // Process REG_NGP from connection 1
-        let handled = reg.process_registration_packet(1, &buf, now_ms());
-        assert!(handled.is_some());
-        assert_eq!(reg.reg1_target_conn(), Some(1));
-
-        let current_time = now_ms();
-        assert!(reg.reg1_next_send_at_ms() <= current_time + 100); // Allow CI scheduler skew
+        reg.set_active_connections(0);
+        let event = reg.process_registration_packet(2, &NGP, 2_000);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
     }
 
+    /// A repeat could reach the receiver within the round trip of a slow link, and
+    /// it answers a REG1 it has served with REG_ERR.
     #[test]
-    fn test_reg2_handling() {
-        let mut reg = SrtlaRegistrationManager::new();
+    fn a_reg1_is_sent_once_and_another_uplink_takes_over_after_the_wait() {
+        let mut reg = awaiting_reg2(1, 1_000);
+        assert!(is_reg1(reg.packet_for(1)));
+        let deadline = 1_000 + REG2_WAIT_MS;
+        for now in (1_000..deadline).step_by(500) {
+            reg.check_timeouts(&[1, 2], now);
+            assert_eq!(reg.packet_for(1), None);
+        }
+        assert_eq!(reg.pending_reg2_conn(), Some(1));
 
-        // Set up pending REG2 state
-        reg.set_pending_reg2_conn(Some(0));
-        let original_id = reg.srtla_id;
-
-        // Create REG2 response packet with modified ID
-        let mut modified_id = original_id;
-        modified_id[SRTLA_ID_LEN / 2..].fill(0xab); // Server modifies last half
-        let buf = RegPacket::reg2(&modified_id);
-
-        let handled = reg.process_registration_packet(0, &buf, now_ms());
-        assert!(handled.is_some());
-
-        // Should have updated the ID and set broadcast pending
-        assert_eq!(reg.srtla_id, modified_id);
+        reg.check_timeouts(&[1, 2], deadline);
         assert_eq!(reg.pending_reg2_conn(), None);
-        assert!(reg.broadcast_reg2_pending());
-        assert_eq!(reg.reg1_target_conn(), None);
+        assert!(is_reg2(reg.packet_for(2)), "another uplink can take over");
+    }
+
+    /// The first uplink may never get coverage.
+    #[test]
+    fn a_silent_receiver_is_asked_on_the_next_uplink_each_time() {
+        let mut reg = SrtlaRegistrationManager::new();
+        let mut asked = Vec::new();
+        for now in (1_000..21_000).step_by(1_000) {
+            reg.check_timeouts(&[1, 2], now);
+            asked.extend([1, 2].into_iter().filter(|&id| is_reg1(reg.packet_for(id))));
+        }
+        assert_eq!(asked, [1, 2, 1]);
+    }
+
+    /// The first answer to an uplink may be a refusal. The other uplinks must still
+    /// be able to ask for a group.
+    #[test]
+    fn a_refused_first_reg2_does_not_hold_up_the_other_uplinks() {
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.check_timeouts(&[1, 2], 1_000);
+        let _ = (reg.packet_for(1), reg.packet_for(2));
+        let event = reg.process_registration_packet(1, &reg_err_packet(), 1_050);
+        assert_eq!(event, Some(RegistrationEvent::RegErr));
+        let event = reg.process_registration_packet(2, &NGP, 1_100);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
+    }
+
+    /// A socket must not be replaced while an answer is on its way to it.
+    #[test]
+    fn an_answer_is_due_from_the_reg1_until_the_reg3() {
+        let mut reg = awaiting_reg2(1, 1_000);
+        assert!(reg.is_answer_due(1, 1_010) && !reg.is_answer_due(2, 1_010));
+
+        let answer = reg2_answer(&reg, 0x5a);
+        reg.process_registration_packet(1, &answer, 4_900);
+        let _ = (reg.packet_for(1), reg.packet_for(2));
+        reg.process_registration_packet(1, &reg3_packet(), 4_950);
+        assert!(!reg.is_answer_due(1, 5_000) && reg.is_answer_due(2, 5_000));
+        assert!(!reg.is_answer_due(2, 4_900 + REG3_WAIT_MS));
+
+        // Without a receiver that has ever answered, a REG2 holds nothing back.
+        let mut reg = SrtlaRegistrationManager::new();
+        reg.check_timeouts(&[1], 1_000);
+        let _ = reg.packet_for(1);
+        assert!(!reg.is_answer_due(1, 1_500));
     }
 
     #[test]
-    fn test_reg3_handling() {
+    fn removing_the_uplink_that_sent_the_reg1_frees_the_others() {
         let mut reg = SrtlaRegistrationManager::new();
+        let _ = (reg.packet_for(1), reg.packet_for(2));
+        reg.forget_connections(&[1]);
+        assert!(!reg.is_awaiting_reg3(1) && reg.is_awaiting_reg3(2));
 
-        assert_eq!(reg.active_connections(), 0);
-        assert!(!reg.has_connected);
-
-        // Create REG3 packet
-        let buf = vec![(SRTLA_TYPE_REG3 >> 8) as u8, (SRTLA_TYPE_REG3 & 0xff) as u8];
-
-        // A REG3 is only honored on an uplink we actually queued a REG2 for.
-        let _ = reg.build_reg2(2);
-        let handled = reg.process_registration_packet(2, &buf, now_ms());
-        assert!(handled.is_some());
-
-        // REG3 should set has_connected flag
-        // Note: active_connections is updated by update_active_connections() during housekeeping
-        assert!(reg.has_connected);
-    }
-
-    #[test]
-    fn test_reg_err_handling() {
-        let mut reg = SrtlaRegistrationManager::new();
-
-        // Set up pending state
-        reg.set_pending_reg2_conn(Some(1));
-        reg.set_pending_timeout_at_ms(now_ms() + 5000);
-        reg.set_reg1_target_conn(Some(1));
-
-        // Create REG_ERR packet
-        let mut buf = vec![0u8; 4];
-        buf[0..2].copy_from_slice(&SRTLA_TYPE_REG_ERR.to_be_bytes());
-
-        let handled = reg.process_registration_packet(1, &buf, now_ms());
-        assert!(handled.is_some());
-
-        // Should clear pending state and wait for a new REG_NGP before retrying
-        let after = now_ms();
-        assert_eq!(reg.pending_reg2_conn(), None);
-        assert_eq!(reg.pending_timeout_at_ms(), 0);
-        assert_eq!(reg.reg1_target_conn(), None);
-        assert!(reg.reg1_next_send_at_ms() >= after + REG2_TIMEOUT * 1000);
+        let mut reg = awaiting_reg2(1, 1_000);
+        reg.forget_connections(&[2]);
+        assert_eq!(reg.pending_reg2_conn(), Some(1));
+        reg.forget_connections(&[1]);
+        let event = reg.process_registration_packet(2, &NGP, 1_100);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
     }
 
     #[test]
     fn test_unrecognized_packet() {
         let mut reg = SrtlaRegistrationManager::new();
-
-        // Create a non-registration packet
         let mut buf = vec![0u8; 4];
         buf[0..2].copy_from_slice(&SRT_TYPE_ACK.to_be_bytes());
-
-        let handled = reg.process_registration_packet(0, &buf, now_ms());
-        assert!(handled.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_reg_driver_initial_reg1() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let connections = [create_test_connection().await];
-
-        let mut ngp = vec![0u8; 2];
-        ngp[0..2].copy_from_slice(&SRTLA_TYPE_REG_NGP.to_be_bytes());
-        reg.process_registration_packet(0, &ngp, now_ms());
-
-        // Should send REG1 to first connection when no connections are active
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-
-        assert_eq!(reg.pending_reg2_conn(), Some(0));
-        assert!(reg.pending_timeout_at_ms() > now_ms());
-    }
-
-    #[tokio::test]
-    async fn test_reg_driver_with_target() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let connections = [
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-
-        // Set a specific target from REG_NGP
-        reg.set_reg1_target_conn(Some(1));
-
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-
-        // Should send to the specified target
-        assert_eq!(reg.pending_reg2_conn(), Some(1));
-    }
-
-    #[tokio::test]
-    async fn test_reg_driver_waits_for_ngp() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let connections = [create_test_connection().await];
-
-        // Without REG_NGP, nothing should happen
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert_eq!(reg.pending_reg2_conn(), None);
-
-        let mut ngp = vec![0u8; 2];
-        ngp[0..2].copy_from_slice(&SRTLA_TYPE_REG_NGP.to_be_bytes());
-        reg.process_registration_packet(0, &ngp, now_ms());
-
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert_eq!(reg.pending_reg2_conn(), Some(0));
-    }
-
-    #[tokio::test]
-    async fn test_broadcast_reg2() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let connections = [
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-
-        // Trigger broadcast
-        reg.set_broadcast_reg2_pending(true);
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-
-        // Should have cleared the broadcast flag
-        assert!(!reg.broadcast_reg2_pending());
-    }
-
-    #[tokio::test]
-    async fn test_send_reg1_to_sets_pending_state() {
-        let mut reg = SrtlaRegistrationManager::new();
-        reg.build_reg1_for(0, now_ms());
-
-        assert_eq!(reg.pending_reg2_conn(), Some(0));
-        assert_eq!(reg.reg1_target_conn(), Some(0));
-        let now = now_ms();
-        assert!(reg.pending_timeout_at_ms() >= now);
-        assert!(reg.reg1_next_send_at_ms() >= now);
-        assert!(reg.reg1_next_send_at_ms() <= reg.pending_timeout_at_ms());
-    }
-
-    #[tokio::test]
-    async fn test_send_reg2_to_does_not_override_state() {
-        let mut reg = SrtlaRegistrationManager::new();
-        // Pretend we already have pending state for another index
-        reg.set_pending_reg2_conn(Some(1));
-        reg.set_reg1_target_conn(Some(1));
-
-        let _ = reg.build_reg2(0);
-
-        // State should remain unchanged
-        assert_eq!(reg.pending_reg2_conn(), Some(1));
-        assert_eq!(reg.reg1_target_conn(), Some(1));
-    }
-
-    #[test]
-    fn test_clear_pending_if_timed_out() {
-        let mut reg = SrtlaRegistrationManager::new();
-
-        let start = now_ms();
-        reg.set_pending_reg2_conn(Some(0));
-        reg.set_pending_timeout_at_ms(start + 10);
-        reg.set_reg1_target_conn(Some(0));
-        reg.set_reg1_next_send_at_ms(start + 1000);
-
-        // Advance time beyond timeout
-        let cleared_time = start + 20;
-        let cleared = reg.clear_pending_if_timed_out(cleared_time);
-
-        assert_eq!(cleared, Some(0));
-        assert_eq!(reg.pending_reg2_conn(), None);
-        assert_eq!(reg.pending_timeout_at_ms(), 0);
-        assert_eq!(reg.reg1_target_conn(), None);
-        assert_eq!(reg.reg1_next_send_at_ms(), cleared_time);
-    }
-
-    #[tokio::test]
-    async fn test_multiple_reg3_connections() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let reg3_packet = vec![0x92, 0x02];
-
-        // Create 3 test connections
-        let connections = vec![
-            create_test_connection().await,
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-
-        // The REG2 broadcast (one per uplink) is what authorizes the REG3s.
-        reg.set_broadcast_reg2_pending(true);
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-
-        // Simulate multiple REG3 responses
-        for conn in &connections {
-            let handled = reg.process_registration_packet(conn.conn_id, &reg3_packet, now_ms());
-            assert!(handled.is_some());
-        }
-
-        assert!(reg.has_connected);
-
-        // Update active connections count based on connection states
-        reg.update_active_connections(&connections);
-
-        // All 3 connections should be active (none timed out)
-        assert_eq!(reg.active_connections(), 3);
-    }
-
-    #[tokio::test]
-    async fn test_reg_driver_timing() {
-        let mut reg = SrtlaRegistrationManager::new();
-
-        // Set future send time to prevent immediate sending
-        reg.set_reg1_next_send_at_ms(now_ms() + 5000);
-
-        // Even with connections available, should not send yet
-        let connections = [create_test_connection().await];
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert_eq!(
-            reg.pending_reg2_conn(),
-            None,
-            "Should not send before next-send time"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_registration_state_transitions() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let connections = [create_test_connection().await];
-
-        // Initial state
-        assert_eq!(reg.active_connections(), 0);
-        assert!(!reg.has_connected);
-
-        // After REG_NGP
-        let id = connections[0].conn_id;
-        let ngp_packet = [0x92, 0x11, 0x00, 0x00];
-        reg.process_registration_packet(id, &ngp_packet, now_ms());
-        assert_eq!(reg.reg1_target_conn(), Some(id));
-
-        // Set up for REG2
-        reg.set_pending_reg2_conn(Some(id));
-
-        // Process REG2
-        let mut modified_id = reg.srtla_id;
-        modified_id[SRTLA_ID_LEN / 2..].fill(0xff);
-        let reg2_packet = RegPacket::reg2(&modified_id);
-        reg.process_registration_packet(id, &reg2_packet, now_ms());
-
-        assert!(reg.broadcast_reg2_pending());
-        assert_eq!(reg.pending_reg2_conn(), None);
-
-        // Drive the broadcast so the uplink holds a REG3 grant, as housekeeping does
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-
-        // Process REG3
-        let reg3_packet = vec![0x92, 0x02];
-        reg.process_registration_packet(id, &reg3_packet, now_ms());
-
-        assert!(reg.has_connected);
-
-        // Update active connections count based on connection states
-        reg.update_active_connections(&connections);
-        assert_eq!(reg.active_connections(), 1);
+        assert!(reg.process_registration_packet(0, &buf, now_ms()).is_none());
     }
 
     #[test]
@@ -326,387 +255,68 @@ mod tests {
         let ids: Vec<_> = (0..8)
             .map(|_| SrtlaRegistrationManager::new().srtla_id)
             .collect();
+        assert!(ids.iter().all(|id| id.iter().any(|&b| b != 0)));
         let all_same = ids.windows(2).all(|w| w[0] == w[1]);
         assert!(!all_same, "All generated IDs were identical unexpectedly");
     }
 
-    #[tokio::test]
-    async fn test_start_probing_emits_a_probe_per_connection() {
-        // Sends now lift to the shell, so `start_probing` can no longer fail to
-        // send: it optimistically records one probe per connection and enters
-        // `WaitingForProbes`. The fallback-when-no-response path is exercised by
-        // `test_check_probing_no_responses_uses_fallback` via the probe timeout.
-        let mut reg = SrtlaRegistrationManager::new();
-        let mut connections = vec![
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-
-        assert_eq!(reg.reg1_target_conn(), None);
-
-        let probes = reg.start_probing(&mut connections, now_ms());
-
-        assert_eq!(probes.len(), 2, "one probe packet queued per connection");
-        assert!(reg.is_probing(), "driver is now awaiting probe responses");
-    }
-
-    #[tokio::test]
-    async fn test_probing_skipped_when_active_connections() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let mut connections = vec![create_test_connection().await];
-
-        connections[0].connected = true;
-        connections[0].last_received = Some(now_ms());
-        reg.update_active_connections(&connections);
-
-        let initial_target = reg.reg1_target_conn();
-        let _ = reg.start_probing(&mut connections, now_ms());
-
-        assert_eq!(reg.reg1_target_conn(), initial_target);
-        assert!(!reg.is_probing());
+    #[test]
+    fn test_registration_manager_creation() {
+        let reg = SrtlaRegistrationManager::new();
+        assert_eq!(reg.active_connections(), 0);
+        assert!(!reg.has_connected());
+        assert_eq!(reg.pending_reg2_conn(), None);
+        assert!(!reg.srtla_id().iter().all(|&b| b == 0));
     }
 
     #[test]
-    fn test_probe_response_tracking() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-
-        reg.set_probing_state_waiting(base);
-        reg.simulate_probe_result(0, 100, base);
-        reg.simulate_probe_result(1, 200, base);
-
-        assert_eq!(reg.probe_results_count(), 2);
-    }
-
-    #[test]
-    fn test_check_probing_complete_selects_lowest_rtt() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-
-        reg.set_probing_state_waiting(base);
-        reg.simulate_probe_result(0, 150, base);
-        reg.simulate_probe_result(1, 50, base);
-        reg.simulate_probe_result(2, 200, base);
-
-        let completed = reg.check_probing_complete(base);
-
-        assert!(completed);
-        assert_eq!(reg.reg1_target_conn(), Some(1));
-        assert!(!reg.is_probing());
-    }
-
-    #[test]
-    fn test_check_probing_timeout_selects_best_available() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-
-        reg.set_probing_state_waiting(base);
-        reg.simulate_probe_result(0, 100, base);
-
-        let completed = reg.check_probing_complete(base + 2_100);
-
-        assert!(completed);
-        assert_eq!(reg.reg1_target_conn(), Some(0));
-        assert!(!reg.is_probing());
-    }
-
-    #[tokio::test]
-    async fn test_check_probing_no_responses_uses_fallback() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-        let mut connections = vec![
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-
-        let _ = reg.start_probing(&mut connections, base);
-
-        let completed = reg.check_probing_complete(base + 2_100);
-
-        assert!(completed);
-        assert_eq!(reg.reg1_target_conn(), Some(connections[0].conn_id));
-        assert!(!reg.is_probing());
-    }
-
-    #[test]
-    fn test_handle_probe_response_records_rtt() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-
-        reg.set_probing_state_waiting(base);
-        reg.simulate_probe_result(0, 0, base);
-        reg.simulate_probe_result(1, 0, base);
-
-        reg.handle_probe_response(0, base + 50);
-
-        reg.handle_probe_response(1, base + 100);
-
-        let completed = reg.check_probing_complete(base + 100);
-
-        assert!(completed);
-        assert_eq!(reg.reg1_target_conn(), Some(0));
-    }
-
-    #[test]
-    fn test_reg_ngp_during_probing_handled_as_probe_response() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-
-        reg.set_probing_state_waiting(base);
-        reg.simulate_probe_result(0, 0, base);
-
-        let ngp_packet = [0x92, 0x11, 0x00, 0x00];
-
-        reg.process_registration_packet(0, &ngp_packet, base + 50);
-
-        assert!(reg.is_probing());
-        assert_eq!(reg.probe_results_count(), 1);
-    }
-
-    #[test]
-    fn test_reg_ngp_after_probing_updates_target() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-
-        reg.set_probing_state_waiting(base);
-        reg.simulate_probe_result(0, 100, base);
-        reg.check_probing_complete(base);
-
-        assert!(!reg.is_probing());
-        assert_eq!(reg.reg1_target_conn(), Some(0));
-
-        let ngp_packet = [0x92, 0x11, 0x00, 0x00];
-        reg.process_registration_packet(1, &ngp_packet, base);
-
-        assert_eq!(reg.reg1_target_conn(), Some(1));
-    }
-
-    // Two-phase SRTLA v2 handshake, driven from the sender side:
-    // REG1 -> REG2(full_id) -> REG2 broadcast -> REG3.
-    #[tokio::test]
-    async fn reg_handshake_two_phase_flow() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let connections = [
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-
-        let first = connections[0].conn_id;
-        let mut ngp = vec![0u8; 2];
-        ngp[0..2].copy_from_slice(&SRTLA_TYPE_REG_NGP.to_be_bytes());
-        reg.process_registration_packet(first, &ngp, now_ms());
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert_eq!(
-            reg.pending_reg2_conn(),
-            Some(first),
-            "REG1 sent on conn 0 -> awaiting REG2"
-        );
-
-        let sender_prefix = reg.srtla_id;
-        let mut full_id = sender_prefix;
-        full_id[SRTLA_ID_LEN / 2..].fill(0x5a);
-        reg.process_registration_packet(first, &RegPacket::reg2(&full_id), now_ms());
-
-        assert_eq!(reg.srtla_id, full_id, "conn 0 adopts the receiver full_id");
-        assert!(reg.broadcast_reg2_pending(), "REG2 broadcast queued");
-        assert_eq!(
-            reg.pending_reg2_conn(),
-            None,
-            "REG2 received clears pending"
-        );
-
-        let broadcast = RegPacket::reg2(&reg.srtla_id);
-        assert_eq!(
-            &broadcast[2..],
-            &full_id[..],
-            "broadcast REG2 carries the full_id to conn N (not just conn 0)"
-        );
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert!(
-            !reg.broadcast_reg2_pending(),
-            "REG2 broadcast consumed after sending to all uplinks"
-        );
-
-        let reg3 = vec![(SRTLA_TYPE_REG3 >> 8) as u8, (SRTLA_TYPE_REG3 & 0xff) as u8];
-        for (idx, conn) in connections.iter().enumerate() {
-            assert!(
-                reg.process_registration_packet(conn.conn_id, &reg3, now_ms())
-                    .is_some(),
-                "REG3 on conn {idx} handled"
-            );
-        }
-        assert!(reg.has_connected(), "REG3 marks the handshake complete");
-    }
-
-    // REG2 reply echoes the client id in full_id: the first SRTLA_ID_LEN/2 bytes
-    // echo the sender id, the tail is receiver-substituted.
-    #[test]
-    fn full_id_propagation_byte_wise() {
-        let mut reg = SrtlaRegistrationManager::new();
-        reg.set_pending_reg2_conn(Some(0));
-
-        let sender_id = reg.srtla_id;
-        let half = SRTLA_ID_LEN / 2;
-
-        let mut full_id = sender_id;
-        for b in full_id[half..].iter_mut() {
-            *b = 0xc3;
-        }
-        reg.process_registration_packet(0, &RegPacket::reg2(&full_id), now_ms());
-
-        assert_eq!(
-            &reg.srtla_id[..half],
-            &sender_id[..half],
-            "first half (sender prefix) must be preserved byte-for-byte"
-        );
-        assert_eq!(
-            &reg.srtla_id[half..],
-            &full_id[half..],
-            "second half must equal the receiver-substituted tail"
-        );
-        for (i, &b) in reg.srtla_id[half..].iter().enumerate() {
-            assert_eq!(b, 0xc3, "tail byte {i} not substituted");
-        }
-    }
-
-    #[test]
-    fn reg2_with_a_foreign_id_half_is_ignored() {
-        let mut reg = SrtlaRegistrationManager::new();
-        reg.set_pending_reg2_conn(Some(0));
+    fn a_reg2_with_a_foreign_id_half_is_ignored_and_the_real_one_accepted() {
+        let mut reg = awaiting_reg2(0, 1_000);
         let original = reg.srtla_id;
-        let half = SRTLA_ID_LEN / 2;
+        let real = reg2_answer(&reg, 0x5a);
+        let mut forged = real.clone();
+        forged[2] ^= 0xff;
 
-        let mut forged = original;
-        for b in forged[..half].iter_mut() {
-            *b ^= 0xff;
-        }
-        forged[half..].fill(0x5a);
-        reg.process_registration_packet(0, &RegPacket::reg2(&forged), now_ms());
-
+        let event = reg.process_registration_packet(0, &forged, 1_010);
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
         assert_eq!(reg.srtla_id, original);
         assert_eq!(reg.pending_reg2_conn(), Some(0));
-        assert!(!reg.broadcast_reg2_pending());
         assert_eq!(reg.out_of_phase_reg2(), 1);
+
+        let event = reg.process_registration_packet(0, &real, 1_020);
+        assert_eq!(event, Some(RegistrationEvent::NewGroup));
+        assert_eq!(reg.srtla_id[..], real[2..]);
     }
 
     #[test]
-    fn the_real_reg2_is_still_accepted_after_a_forged_one() {
-        let mut reg = SrtlaRegistrationManager::new();
-        reg.set_pending_reg2_conn(Some(0));
-        let original = reg.srtla_id;
-        let half = SRTLA_ID_LEN / 2;
-
-        let mut forged = original;
-        for b in forged[..half].iter_mut() {
-            *b ^= 0xff;
+    fn a_reg2_is_ignored_when_short_or_on_another_uplink() {
+        let mut reg = awaiting_reg2(0, 1_000);
+        let answer = reg2_answer(&reg, 0x5a);
+        for (id, pkt) in [(0, &answer[..200]), (1, &answer[..])] {
+            let event = reg.process_registration_packet(id, pkt, 1_010);
+            assert_eq!(event, Some(RegistrationEvent::Ignored));
         }
-        forged[half..].fill(0x5a);
-        reg.process_registration_packet(0, &RegPacket::reg2(&forged), now_ms());
-
-        let mut real = original;
-        real[half..].fill(0x5a);
-        reg.process_registration_packet(0, &RegPacket::reg2(&real), now_ms());
-
-        assert_eq!(reg.srtla_id, real);
-        assert!(reg.broadcast_reg2_pending());
-        assert_eq!(reg.pending_reg2_conn(), None);
+        assert_eq!(reg.pending_reg2_conn(), Some(0));
     }
 
     #[test]
     fn reg2_with_trailing_padding_is_accepted() {
-        let mut reg = SrtlaRegistrationManager::new();
-        reg.set_pending_reg2_conn(Some(0));
-        let mut real = reg.srtla_id;
-        real[SRTLA_ID_LEN / 2..].fill(0x5a);
-
-        let mut buf = RegPacket::reg2(&real).to_vec();
-        buf.extend_from_slice(&[0u8; 16]);
-        reg.process_registration_packet(0, &buf, now_ms());
-
-        assert_eq!(reg.srtla_id, real);
-        assert!(reg.broadcast_reg2_pending());
+        let mut reg = awaiting_reg2(0, 1_000);
+        let mut answer = reg2_answer(&reg, 0x5a);
+        answer.extend_from_slice(&[0u8; 16]);
+        let event = reg.process_registration_packet(0, &answer, 1_010);
+        assert_eq!(event, Some(RegistrationEvent::NewGroup));
     }
 
     #[test]
     fn reg2_after_rehome_still_matches() {
         let mut reg = SrtlaRegistrationManager::new();
-        let before = reg.srtla_id;
+        let answer = reg2_answer(&reg, 0x5a);
         reg.reset_for_rehome();
-        reg.set_pending_reg2_conn(Some(0));
-
-        let mut reply = before;
-        reply[SRTLA_ID_LEN / 2..].fill(0x5a);
-        reg.process_registration_packet(0, &RegPacket::reg2(&reply), now_ms());
-
-        assert_eq!(reg.srtla_id, reply);
+        reg.process_registration_packet(0, &NGP, 1_000);
+        reg.process_registration_packet(0, &answer, 1_010);
+        assert_eq!(reg.srtla_id[..], answer[2..]);
         assert_eq!(reg.out_of_phase_reg2(), 0);
-    }
-
-    // Registration timing is wall-clock (now_ms == SystemTime), so the timeout is
-    // exercised through the production seam clear_pending_if_timed_out with explicit
-    // logical now values — never a real sleep; the paused clock keeps it deterministic.
-    #[tokio::test(start_paused = true)]
-    async fn reg2_timeout_fires_at_4s_logical() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let base = now_ms();
-        reg.build_reg1_for(0, base);
-        assert_eq!(reg.pending_reg2_conn(), Some(0));
-
-        let deadline = reg.pending_timeout_at_ms();
-        assert!(
-            deadline >= base + REG2_TIMEOUT * 1000 && deadline <= now_ms() + REG2_TIMEOUT * 1000,
-            "REG2 deadline must be REG2_TIMEOUT (4s) past the REG1 send"
-        );
-
-        assert_eq!(
-            reg.clear_pending_if_timed_out(deadline - 1),
-            None,
-            "must not time out before REG2_TIMEOUT"
-        );
-        assert_eq!(
-            reg.clear_pending_if_timed_out(deadline),
-            Some(0),
-            "REG2 wait must time out at REG2_TIMEOUT (4s)"
-        );
-        assert_eq!(reg.pending_reg2_conn(), None, "timeout clears pending");
-        assert_eq!(
-            reg.pending_timeout_at_ms(),
-            0,
-            "timeout clears the deadline"
-        );
-    }
-
-    // handle_reg2 arms the REG3 deadline (REG3_TIMEOUT, 4s) and clears pending on
-    // success; re-arming pending models "REG3 never arrived" so the same seam can be
-    // driven to the REG3 boundary in logical time.
-    #[tokio::test(start_paused = true)]
-    async fn reg3_timeout_fires_at_4s_logical() {
-        let mut reg = SrtlaRegistrationManager::new();
-
-        reg.set_pending_reg2_conn(Some(0));
-        let mut full_id = reg.srtla_id;
-        full_id[SRTLA_ID_LEN / 2..].fill(0x7e);
-
-        let base = now_ms();
-        reg.process_registration_packet(0, &RegPacket::reg2(&full_id), now_ms());
-
-        let deadline = reg.pending_timeout_at_ms();
-        assert!(
-            deadline >= base + REG3_TIMEOUT * 1000 && deadline <= now_ms() + REG3_TIMEOUT * 1000,
-            "REG3 deadline must be REG3_TIMEOUT (4s) past the received REG2"
-        );
-
-        reg.set_pending_reg2_conn(Some(0));
-        assert_eq!(
-            reg.clear_pending_if_timed_out(deadline - 1),
-            None,
-            "must not time out before REG3_TIMEOUT"
-        );
-        assert_eq!(
-            reg.clear_pending_if_timed_out(deadline),
-            Some(0),
-            "REG3 wait must time out at REG3_TIMEOUT (4s)"
-        );
     }
 
     // ------------------------------------------------------------------
@@ -717,9 +327,8 @@ mod tests {
     // actually has in flight.
     //
     // The shell (`src/sender/uplink_recv.rs`) keys its connection-state effects
-    // on the returned `RegistrationEvent`: `Reg3` runs
-    // `clear_pre_registration_state` + `connected = true`, `RegErr` runs
-    // `connected = false`. `None` means "no registration effect", so these
+    // on the returned `RegistrationEvent`: `Reg3` runs `on_registered`, `RegErr`
+    // runs `on_registration_error`. `Ignored` has no effect at all, so these
     // tests assert on the returned event; `apply_shell_registration_effects`
     // mirrors that dispatch to prove the end-to-end consequence on a live link.
     // ------------------------------------------------------------------
@@ -744,15 +353,8 @@ mod tests {
         now: u64,
     ) {
         match event {
-            Some(RegistrationEvent::Reg3) => {
-                conn.clear_pre_registration_state(now);
-                conn.connected = true;
-                conn.last_received = Some(now);
-            }
-            Some(RegistrationEvent::RegErr) => {
-                conn.connected = false;
-                conn.last_received = None;
-            }
+            Some(RegistrationEvent::Reg3) => conn.on_registered(now),
+            Some(RegistrationEvent::RegErr) => conn.on_registration_error(),
             _ => {}
         }
     }
@@ -767,7 +369,11 @@ mod tests {
         conn.connected = false;
 
         let event = reg.process_registration_packet(0, &reg3_packet(), now_ms());
-        assert!(event.is_none(), "an unsolicited REG3 produces no event");
+        assert_eq!(
+            event,
+            Some(RegistrationEvent::Ignored),
+            "an unsolicited REG3 has no effect"
+        );
         apply_shell_registration_effects(event, &mut conn, now_ms());
 
         assert!(
@@ -778,7 +384,7 @@ mod tests {
         assert_eq!(reg.out_of_phase_reg3(), 1);
 
         // ...and the same frame is honored once a REG2 has actually gone out.
-        let _ = reg.build_reg2(0);
+        let _ = reg.packet_for(0);
         let event = reg.process_registration_packet(0, &reg3_packet(), now_ms());
         assert!(matches!(event, Some(RegistrationEvent::Reg3)));
         assert!(reg.has_connected());
@@ -794,7 +400,7 @@ mod tests {
         let mut conn = create_test_connection().await;
         let now = now_ms();
 
-        let _ = reg.build_reg2(0);
+        let _ = reg.packet_for(0);
         assert!(reg.is_awaiting_reg3(0));
         let event = reg.process_registration_packet(0, &reg3_packet(), now);
         apply_shell_registration_effects(event, &mut conn, now);
@@ -813,8 +419,9 @@ mod tests {
         assert_eq!(conn.in_flight_packets, 2);
 
         let event = reg.process_registration_packet(0, &reg3_packet(), now_ms());
-        assert!(
-            event.is_none(),
+        assert_eq!(
+            event,
+            Some(RegistrationEvent::Ignored),
             "a replayed REG3 must not reach the shell's registration effects"
         );
         apply_shell_registration_effects(event, &mut conn, now_ms());
@@ -839,14 +446,14 @@ mod tests {
         let mut conn = create_test_connection().await;
         let now = now_ms();
 
-        let _ = reg.build_reg2(0);
+        let _ = reg.packet_for(0);
         let event = reg.process_registration_packet(0, &reg3_packet(), now);
         apply_shell_registration_effects(event, &mut conn, now);
         conn.register_packet(1, now);
 
         for _ in 0..64 {
             let event = reg.process_registration_packet(0, &reg3_packet(), now_ms());
-            assert!(event.is_none());
+            assert_eq!(event, Some(RegistrationEvent::Ignored));
             apply_shell_registration_effects(event, &mut conn, now_ms());
         }
 
@@ -865,7 +472,7 @@ mod tests {
         let mut conn = create_test_connection().await;
         let now = now_ms();
 
-        let _ = reg.build_reg2(0);
+        let _ = reg.packet_for(0);
         let event = reg.process_registration_packet(0, &reg3_packet(), now);
         apply_shell_registration_effects(event, &mut conn, now);
         assert!(conn.connected);
@@ -873,8 +480,8 @@ mod tests {
         // The link times out; housekeeping resets it and resends REG2.
         conn.mark_for_recovery();
         assert!(!conn.connected);
-        reg.update_active_connections(std::slice::from_ref(&conn));
-        let _ = reg.build_reg2(0);
+        reg.set_active_connections(0);
+        let _ = reg.packet_for(0);
         assert!(
             reg.is_awaiting_reg3(0),
             "the reconnect REG2 must re-arm the one-shot grant"
@@ -888,62 +495,6 @@ mod tests {
         apply_shell_registration_effects(event, &mut conn, now_ms());
         assert!(conn.connected, "the link re-registers");
         assert_eq!(reg.out_of_phase_reg3(), 0);
-    }
-
-    /// A REG2 broadcast must not re-arm the consumed grant of an uplink that is
-    /// already established and forwarding: the REG3 it provokes would otherwise
-    /// wipe that link's live state.
-    #[tokio::test]
-    async fn reg2_broadcast_does_not_rearm_a_connected_uplink() {
-        let mut reg = SrtlaRegistrationManager::new();
-        let mut connections = vec![
-            create_test_connection().await,
-            create_test_connection().await,
-        ];
-        let now = now_ms();
-        connections[0].connected = false;
-        connections[1].connected = false;
-
-        // Uplink 0 is live and forwarding; uplink 1 is still unregistered.
-        let (id0, id1) = (connections[0].conn_id, connections[1].conn_id);
-        let _ = reg.build_reg2(id0);
-        let event = reg.process_registration_packet(id0, &reg3_packet(), now);
-        apply_shell_registration_effects(event, &mut connections[0], now);
-        connections[0].register_packet(42, now);
-        assert!(connections[0].connected && connections[0].in_flight_packets == 1);
-
-        reg.update_active_connections(&connections);
-        reg.set_broadcast_reg2_pending(true);
-        let sends = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert!(
-            sends.broadcast_reg2.is_some(),
-            "the broadcast still goes out"
-        );
-        assert!(
-            !reg.is_awaiting_reg3(id0),
-            "the connected uplink's consumed grant must not be re-armed"
-        );
-        assert!(
-            reg.is_awaiting_reg3(id1),
-            "an unregistered uplink still gets a grant"
-        );
-
-        // The receiver answers the broadcast on both links.
-        let event = reg.process_registration_packet(id0, &reg3_packet(), now_ms());
-        apply_shell_registration_effects(event, &mut connections[0], now_ms());
-        assert_eq!(
-            connections[0].in_flight_packets, 1,
-            "the live uplink keeps its in-flight state"
-        );
-        assert!(connections[0].connected);
-
-        let event = reg.process_registration_packet(id1, &reg3_packet(), now_ms());
-        assert!(
-            matches!(event, Some(RegistrationEvent::Reg3)),
-            "uplink 1 registers normally"
-        );
-        apply_shell_registration_effects(event, &mut connections[1], now_ms());
-        assert!(connections[1].connected);
     }
 
     /// A reload that removes uplink A shifts B and C down one position. The
@@ -962,7 +513,7 @@ mod tests {
             connections[2].conn_id,
         );
 
-        let _ = reg.build_reg2(b);
+        let _ = reg.packet_for(b);
         connections.remove(0);
 
         assert!(
@@ -972,9 +523,9 @@ mod tests {
             ),
             "B's REG3 is honored after the shift"
         );
-        assert!(
-            reg.process_registration_packet(c, &reg3_packet(), now_ms())
-                .is_none(),
+        assert_eq!(
+            reg.process_registration_packet(c, &reg3_packet(), now_ms()),
+            Some(RegistrationEvent::Ignored),
             "C holds no grant"
         );
     }
@@ -989,7 +540,7 @@ mod tests {
         let mut conn = create_test_connection().await;
         let now = now_ms();
 
-        let _ = reg.build_reg2(0);
+        let _ = reg.packet_for(0);
         let event = reg.process_registration_packet(0, &reg3_packet(), now);
         apply_shell_registration_effects(event, &mut conn, now);
         conn.register_packet(5, now);
@@ -997,8 +548,9 @@ mod tests {
 
         for _ in 0..64 {
             let event = reg.process_registration_packet(0, &reg_err_packet(), now_ms());
-            assert!(
-                event.is_none(),
+            assert_eq!(
+                event,
+                Some(RegistrationEvent::Ignored),
                 "an out-of-phase REG_ERR must not reach the shell's teardown"
             );
             apply_shell_registration_effects(event, &mut conn, now_ms());
@@ -1019,19 +571,18 @@ mod tests {
     fn out_of_phase_reg_err_does_not_damage_another_uplinks_handshake() {
         let mut reg = SrtlaRegistrationManager::new();
 
-        reg.build_reg1_for(1, now_ms());
+        reg.process_registration_packet(1, &NGP, now_ms());
         assert_eq!(reg.pending_reg2_conn(), Some(1));
         let deadline = reg.pending_timeout_at_ms();
 
         let event = reg.process_registration_packet(0, &reg_err_packet(), now_ms());
-        assert!(event.is_none());
+        assert_eq!(event, Some(RegistrationEvent::Ignored));
 
         assert_eq!(
             reg.pending_reg2_conn(),
             Some(1),
             "uplink B keeps its in-flight REG2 window"
         );
-        assert_eq!(reg.reg1_target_conn(), Some(1), "uplink B keeps its target");
         assert_eq!(reg.pending_timeout_at_ms(), deadline);
         assert_eq!(reg.out_of_phase_reg_err(), 1);
     }
@@ -1044,7 +595,7 @@ mod tests {
         let mut reg = SrtlaRegistrationManager::new();
         let mut conn = create_test_connection().await;
         conn.connected = true;
-        reg.build_reg1_for(0, now_ms());
+        reg.process_registration_packet(0, &NGP, now_ms());
 
         let after = now_ms();
         let event = reg.process_registration_packet(0, &reg_err_packet(), after);
@@ -1053,16 +604,22 @@ mod tests {
 
         assert!(!conn.connected, "an in-phase REG_ERR tears the link down");
         assert_eq!(reg.pending_reg2_conn(), None);
-        assert_eq!(reg.reg1_target_conn(), None);
         assert_eq!(reg.pending_timeout_at_ms(), 0);
-        assert!(reg.reg1_next_send_at_ms() >= after + REG2_TIMEOUT * 1000);
         assert_eq!(reg.out_of_phase_reg_err(), 0);
+        reg.check_timeouts(&[0, 1], after + 60_000);
+        assert_eq!(
+            reg.pending_reg2_conn(),
+            None,
+            "the next REG1 waits for a REG_NGP"
+        );
+        let event = reg.process_registration_packet(1, &NGP, after + 60_000);
+        assert_eq!(event, Some(RegistrationEvent::Advanced));
 
         // Awaiting REG3.
         let mut reg = SrtlaRegistrationManager::new();
         let mut conn = create_test_connection().await;
         conn.connected = true;
-        let _ = reg.build_reg2(0);
+        let _ = reg.packet_for(0);
         assert!(reg.is_awaiting_reg3(0));
 
         let event = reg.process_registration_packet(0, &reg_err_packet(), now_ms());
@@ -1079,8 +636,7 @@ mod tests {
 
     /// End-to-end liveness regression guard: the full REG_NGP → REG1 → REG2 →
     /// broadcast → REG3 flow still registers every uplink with the gates on,
-    /// and a receiver restart (REG_ERR mid-handshake, then a fresh cycle) still
-    /// recovers.
+    /// and a receiver restart still recovers, starting on another uplink.
     #[tokio::test]
     async fn hardened_flow_still_registers_and_recovers() {
         let mut reg = SrtlaRegistrationManager::new();
@@ -1088,64 +644,44 @@ mod tests {
             create_test_connection().await,
             create_test_connection().await,
         ];
-
-        // Cold start: nothing is registered yet.
         for conn in connections.iter_mut() {
             conn.connected = false;
         }
         let (id0, id1) = (connections[0].conn_id, connections[1].conn_id);
-        let ngp = [0x92, 0x11];
-        reg.process_registration_packet(id0, &ngp, now_ms());
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert_eq!(reg.pending_reg2_conn(), Some(id0));
 
-        let mut full_id = reg.srtla_id;
-        full_id[SRTLA_ID_LEN / 2..].fill(0x5a);
-        reg.process_registration_packet(id0, &RegPacket::reg2(&full_id), now_ms());
-        reg.update_active_connections(&connections);
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
+        for (asks, receiver_half, now) in [(id0, 0x5a, 1_000), (id1, 0x7e, 60_000)] {
+            let event = reg.process_registration_packet(asks, &NGP, now);
+            assert_eq!(event, Some(RegistrationEvent::Advanced));
+            assert_eq!(reg.pending_reg2_conn(), Some(asks));
 
-        for (idx, conn) in connections.iter_mut().enumerate() {
-            let now = now_ms();
-            let event = reg.process_registration_packet(conn.conn_id, &reg3_packet(), now);
-            assert!(
-                matches!(event, Some(RegistrationEvent::Reg3)),
-                "uplink {idx} must register on the cold-start flow"
-            );
-            apply_shell_registration_effects(event, conn, now);
+            let answer = reg2_answer(&reg, receiver_half);
+            reg.process_registration_packet(asks, &answer, now + 50);
+            for (idx, conn) in connections.iter_mut().enumerate() {
+                assert!(is_reg2(reg.packet_for(conn.conn_id)));
+                let event =
+                    reg.process_registration_packet(conn.conn_id, &reg3_packet(), now + 100);
+                assert!(
+                    matches!(event, Some(RegistrationEvent::Reg3)),
+                    "uplink {idx} must register"
+                );
+                conn.on_registered(now + 100);
+            }
+            let answered = |connections: &[srtla_core::connection::SrtlaConnection]| {
+                connections
+                    .iter()
+                    .filter(|c| c.is_answered(now + 100))
+                    .count()
+            };
+            assert_eq!(answered(&connections), 2);
+            reg.set_active_connections(2);
+
+            // The receiver restarts: every link drops.
+            for conn in connections.iter_mut() {
+                conn.mark_for_recovery();
+            }
+            assert_eq!(answered(&connections), 0);
+            reg.set_active_connections(0);
         }
-        assert!(connections.iter().all(|c| c.connected));
-        reg.update_active_connections(&connections);
-        assert_eq!(reg.active_connections(), 2);
-
-        // Receiver restart: every link drops, housekeeping resets them and the
-        // whole handshake runs again from a fresh REG_NGP.
-        for conn in connections.iter_mut() {
-            conn.mark_for_recovery();
-        }
-        reg.update_active_connections(&connections);
-        assert_eq!(reg.active_connections(), 0);
-
-        reg.process_registration_packet(id1, &ngp, now_ms());
-        assert_eq!(reg.reg1_target_conn(), Some(id1));
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-        assert_eq!(reg.pending_reg2_conn(), Some(id1));
-
-        let mut full_id = reg.srtla_id;
-        full_id[SRTLA_ID_LEN / 2..].fill(0x7e);
-        reg.process_registration_packet(id1, &RegPacket::reg2(&full_id), now_ms());
-        let _ = reg.reg_driver_pending_sends(&connections, now_ms());
-
-        for (idx, conn) in connections.iter_mut().enumerate() {
-            let now = now_ms();
-            let event = reg.process_registration_packet(conn.conn_id, &reg3_packet(), now);
-            assert!(
-                matches!(event, Some(RegistrationEvent::Reg3)),
-                "uplink {idx} must re-register after the receiver restart"
-            );
-            apply_shell_registration_effects(event, conn, now);
-        }
-        assert!(connections.iter().all(|c| c.connected));
         assert_eq!(reg.out_of_phase_reg3(), 0);
         assert_eq!(reg.out_of_phase_reg_err(), 0);
     }
@@ -1189,16 +725,10 @@ mod tests {
         let mut reg = SrtlaRegistrationManager::new();
         let client_half: Vec<u8> = reg.srtla_id()[..SRTLA_ID_LEN / 2].to_vec();
 
-        // Drive it into a fully-registered-then-lost state against the old
-        // receiver: server half filled in, REG3 grant armed, REG1 target picked,
-        // a REG2 broadcast queued and probing already complete.
+        // Registered with the old receiver, then lost, with a new REG1 unanswered.
         reg.srtla_id[SRTLA_ID_LEN / 2..].fill(0xab);
-        reg.set_pending_reg2_conn(Some(1));
-        reg.set_pending_timeout_at_ms(now_ms() + 5_000);
-        reg.set_reg1_target_conn(Some(1));
-        reg.set_reg1_next_send_at_ms(now_ms() + 1_000);
-        reg.set_broadcast_reg2_pending(true);
-        reg.arm_reg3_gate(0);
+        reg.process_registration_packet(1, &NGP, now_ms());
+        reg.set_active_connections(1);
         reg.has_connected = true;
 
         reg.reset_for_rehome();
@@ -1220,15 +750,8 @@ mod tests {
 
         assert_eq!(reg.pending_reg2_conn(), None);
         assert_eq!(reg.pending_timeout_at_ms(), 0);
-        assert_eq!(reg.reg1_target_conn(), None);
-        assert_eq!(reg.reg1_next_send_at_ms(), 0);
-        assert!(!reg.broadcast_reg2_pending());
         assert!(!reg.is_awaiting_reg3(0));
         assert_eq!(reg.active_connections(), 0);
-        assert!(
-            !reg.is_probing(),
-            "probing is reset to NotStarted, not left mid-flight"
-        );
         assert!(
             reg.has_connected(),
             "has_connected must survive a re-home because it selects the normal forwarding path"

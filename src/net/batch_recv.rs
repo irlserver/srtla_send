@@ -71,9 +71,9 @@ mod unix_impl {
 
     /// Async UDP socket with batch receive support via `recvmmsg`.
     ///
-    /// Readiness comes from tokio's `UdpSocket`; the batch syscalls
-    /// (`recvmmsg`, `sendmmsg`) run inside its `try_io`, so a `WouldBlock`
-    /// clears readiness exactly as tokio's own I/O methods do.
+    /// Read readiness comes from tokio's `UdpSocket`: `recvmmsg` runs inside its
+    /// `try_io`, so a `WouldBlock` clears readiness exactly as tokio's own I/O
+    /// methods do. Sends never wait, so they are plain non-blocking syscalls.
     ///
     /// The socket is deliberately **not** connected: `peer` carries the receiver
     /// address explicitly on every send, and the receive path accepts datagrams
@@ -173,62 +173,22 @@ mod unix_impl {
             std::future::poll_fn(|cx| self.poll_recv_batch_no_addr(cx, buffer)).await
         }
 
-        /// Send data to the peer asynchronously.
-        pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = self
-                .inner
-                .async_io(Interest::WRITABLE, || {
-                    SockRef::from(&self.inner).send_to(buf, &self.peer)
-                })
-                .await?;
+        /// Send one control packet without waiting. A full send buffer is an error.
+        /// The caller sends the same kind of packet again later, and waiting here
+        /// would hold up every other uplink.
+        pub fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = SockRef::from(&self.inner).send_to(buf, &self.peer)?;
             self.record_sent();
             Ok(n)
         }
 
-        /// Try to send data without blocking.
-        ///
-        /// Returns WouldBlock if the socket is not ready.
-        #[allow(dead_code)]
-        pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_io(Interest::WRITABLE, || {
-                SockRef::from(&self.inner).send_to(buf, &self.peer)
-            })
-        }
-
-        /// Send several datagrams to the peer in one `sendmmsg` syscall.
+        /// Send up to [`BATCH_SEND_SIZE`] datagrams to the peer in one `sendmmsg`
+        /// syscall, without waiting.
         ///
         /// Returns the number of datagrams the kernel accepted, which may be
-        /// fewer than requested: `sendmmsg` reports a short send rather than
-        /// blocking once the socket buffer fills. The caller must resend the
-        /// remainder (see `BatchSender::flush`).
-        pub async fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
-            if bufs.is_empty() {
-                return Ok(0);
-            }
-            loop {
-                // `async_io` waits for writability and retries on `WouldBlock`.
-                match self
-                    .inner
-                    .async_io(Interest::WRITABLE, || self.try_send_batch(bufs))
-                    .await
-                {
-                    // A signal can interrupt the syscall before any datagram is
-                    // queued; that is not a send failure, so retry rather than
-                    // tearing the link down.
-                    Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Ok(n) => {
-                        if n > 0 {
-                            self.record_sent();
-                        }
-                        return Ok(n);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        /// Non-blocking `sendmmsg`. Sends at most [`BATCH_SEND_SIZE`] datagrams.
-        pub fn try_send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+        /// fewer than requested once the send buffer fills. A buffer that is full
+        /// from the start is a `WouldBlock` error.
+        pub fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
             let n = bufs.len().min(BATCH_SEND_SIZE);
             if n == 0 {
                 return Ok(0);
@@ -275,15 +235,8 @@ mod unix_impl {
             if ret < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            self.record_sent();
             Ok(ret as usize)
-        }
-
-        /// Try to receive data without blocking.
-        ///
-        /// Returns WouldBlock if no data is available.
-        #[allow(dead_code)]
-        pub fn try_recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.inner.try_recv(buf)
         }
 
         /// Get a reference to the underlying socket.
@@ -615,7 +568,6 @@ mod unix_impl {
     mod tests {
         use std::io::{Error, ErrorKind};
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-        use std::time::Duration;
 
         use srtla_protocol::MTU;
 
@@ -654,8 +606,8 @@ mod unix_impl {
             let b = BatchUdpSocket::new(b, a_addr).unwrap();
 
             let payloads: [&[u8]; 3] = [b"one", b"two", b"three"];
-            assert_eq!(a.send_batch(&payloads).await.unwrap(), 3);
-            assert_eq!(a.send(b"four").await.unwrap(), 4);
+            assert_eq!(a.send_batch(&payloads).unwrap(), 3);
+            assert_eq!(a.send(b"four").unwrap(), 4);
 
             let mut buffer = RecvMmsgBuffer::new();
             let mut received = Vec::new();
@@ -676,11 +628,11 @@ mod unix_impl {
             assert_eq!(received, [&b"one"[..], b"two", b"three", b"four"]);
         }
 
-        // Documents for plan 015 that loopback never applies send backpressure,
-        // so the head-of-line case cannot be reproduced here.
+        // Documents that loopback never applies send backpressure,
+        // so a full send buffer cannot be reproduced here.
         #[tokio::test]
         #[cfg_attr(miri, ignore)]
-        async fn send_batch_does_not_wait_on_loopback_with_a_tiny_send_buffer() {
+        async fn send_batch_does_not_fail_on_loopback_with_a_tiny_send_buffer() {
             let a = loopback_socket();
             let b = loopback_socket();
             a.set_send_buffer_size(1).unwrap();
@@ -688,19 +640,9 @@ mod unix_impl {
 
             let payload = [0u8; 1316];
             let batch = [&payload[..]; 32];
-            let mut timeouts = 0;
             for _ in 0..125 {
-                match tokio::time::timeout(Duration::from_millis(100), a.send_batch(&batch)).await {
-                    Ok(result) => {
-                        result.expect("send_batch failed on loopback");
-                    }
-                    Err(_) => timeouts += 1,
-                }
+                a.send_batch(&batch).expect("send_batch failed on loopback");
             }
-            assert_eq!(
-                timeouts, 0,
-                "send_batch waited past 100ms {timeouts} times on loopback"
-            );
         }
 
         // Exercises the unsafe sockaddr_storage → SocketAddr pointer casts with
@@ -836,7 +778,7 @@ mod fallback_impl {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use socket2::Socket;
+    use socket2::{SockRef, Socket};
     use srtla_core::utils::now_ms;
     use tokio::net::UdpSocket;
 
@@ -904,48 +846,28 @@ mod fallback_impl {
             recv_udp_batch(&self.inner, buffer).await
         }
 
-        /// Send data to the peer.
-        pub async fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = self.inner.send_to(buf, self.peer).await?;
+        /// Send one control packet without waiting. A full send buffer is an error.
+        /// The caller sends the same kind of packet again later, and waiting here
+        /// would hold up every other uplink.
+        pub fn send(&self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = SockRef::from(&self.inner).send_to(buf, &self.peer.into())?;
             self.record_sent();
             Ok(n)
         }
 
         /// Send several datagrams to the peer.
         ///
-        /// There is no `sendmmsg` off Linux, so this sends one at a time and
-        /// exists only to keep [`BatchSender::flush`] platform-agnostic. It
-        /// reports how many datagrams were accepted before the first error, so
-        /// the caller's resend bookkeeping is identical on both paths.
-        pub async fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
-            let mut sent = 0;
-            for buf in bufs {
-                match self.inner.send_to(buf, self.peer).await {
-                    Ok(_) => sent += 1,
-                    // Mirror `sendmmsg`: once at least one datagram is away, a
-                    // failure is reported as a short send, not an error. The
-                    // caller retries the remainder and will surface the error
-                    // then if it persists.
-                    Err(_) if sent > 0 => break,
-                    Err(e) => return Err(e),
+        /// There is no `sendmmsg` off Linux, so this sends one at a time. Like
+        /// `sendmmsg`, it reports an error only when the first datagram fails.
+        pub fn send_batch(&self, bufs: &[&[u8]]) -> std::io::Result<usize> {
+            for (sent, buf) in bufs.iter().enumerate() {
+                match self.send(buf) {
+                    Err(e) if sent == 0 => return Err(e),
+                    Err(_) => return Ok(sent),
+                    Ok(_) => {}
                 }
             }
-            if sent > 0 {
-                self.record_sent();
-            }
-            Ok(sent)
-        }
-
-        /// Try to send data without blocking.
-        #[allow(dead_code)]
-        pub fn try_send(&self, buf: &[u8]) -> std::io::Result<usize> {
-            self.inner.try_send_to(buf, self.peer)
-        }
-
-        /// Try to receive data without blocking.
-        #[allow(dead_code)]
-        pub fn try_recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.inner.try_recv(buf)
+            Ok(bufs.len())
         }
 
         /// Get a reference to the underlying socket.

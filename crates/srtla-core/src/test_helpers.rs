@@ -117,3 +117,18 @@ pub async fn create_test_connections(count: usize) -> SmallVec<SrtlaConnection, 
 pub async fn advance_test_clock(by: Duration) {
     tokio::time::advance(by).await;
 }
+
+impl SrtlaConnection {
+    /// Flush the batch queue into a socket that takes everything, and return the
+    /// datagrams.
+    pub fn take_batch(&mut self, now: u64) -> Vec<Vec<u8>> {
+        let mut taken = Vec::new();
+        let flushed = self.flush_batch(now, |datagrams| {
+            taken = datagrams.iter().map(|d| d.to_vec()).collect();
+            Ok::<_, std::convert::Infallible>(datagrams.len())
+        });
+        match flushed {
+            Ok(()) => taken,
+        }
+    }
+}

@@ -19,7 +19,10 @@ mod tests {
 
     use crate::sender::{ClientDedup, process_uplink_packet};
 
-    async fn deliver(conn: &mut srtla_core::connection::SrtlaConnection, data: &[u8]) {
+    async fn deliver(
+        conn: &mut srtla_core::connection::SrtlaConnection,
+        data: &[u8],
+    ) -> srtla_core::connection::SrtlaIncoming {
         let mut reg = SrtlaRegistrationManager::new();
         let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (instant_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -33,7 +36,7 @@ mod tests {
             data,
         )
         .await
-        .unwrap();
+        .unwrap()
     }
 
     fn srt_ack() -> Vec<u8> {
@@ -85,6 +88,18 @@ mod tests {
         assert!(conn.last_received.unwrap() >= now_ms().saturating_sub(10));
     }
 
+    /// Anyone can send these to an uplink's port. As a sign of life they would keep
+    /// a dead link from being repaired.
+    #[tokio::test]
+    async fn an_unsolicited_reg3_or_reg_err_is_not_a_sign_of_life() {
+        for packet_type in [SRTLA_TYPE_REG3, SRTLA_TYPE_REG_ERR] {
+            let mut conn = registered_link(1_000).await;
+            let incoming = deliver(&mut conn, &packet_type.to_be_bytes()).await;
+            assert_eq!(conn.last_received, Some(1_000));
+            assert!(conn.connected && incoming.forward_to_client.is_empty());
+        }
+    }
+
     async fn registered_link(now: u64) -> srtla_core::connection::SrtlaConnection {
         let mut conn = create_test_connections(1).await.remove(0);
         conn.connected = true;
@@ -93,23 +108,15 @@ mod tests {
         conn
     }
 
+    /// The sender registers an unanswered link again on every housekeeping tick,
+    /// and SRT gives up after 5 s, so this leaves time for several attempts.
     #[tokio::test]
-    async fn only_a_silent_registered_link_refreshes_its_registration() {
+    async fn a_silent_link_counts_as_unanswered_long_before_srt_gives_up() {
         let t0 = 100_000;
-        let mut conn = registered_link(t0).await;
-        assert!(!conn.try_begin_refresh(t0 + 1_000), "an echo is still due");
-        assert!(conn.try_begin_refresh(t0 + 2_000));
-        assert!(!conn.try_begin_refresh(t0 + 2_100), "once per second");
-        assert!(conn.try_begin_refresh(t0 + 3_000));
-
-        assert!(conn.is_timed_out(t0 + 5_000));
-        assert!(
-            !conn.try_begin_refresh(t0 + 5_000),
-            "a timed-out link reconnects instead"
-        );
-
-        let mut recovering = recovering_link().await;
-        assert!(!recovering.try_begin_refresh(now_ms() + 2_000));
+        let conn = registered_link(t0).await;
+        assert!(conn.is_answered(t0 + 1_499), "an echo is still due");
+        assert!(!conn.is_answered(t0 + 1_500));
+        assert!(!recovering_link().await.is_answered(now_ms()));
     }
 
     /// The REG3 for an in-place refresh arrives on a link that carries traffic.

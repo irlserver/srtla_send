@@ -171,6 +171,28 @@ fn assert_signal_exits_cleanly(sig: &str, signum: u32) {
     );
 }
 
+/// A SIGHUP has no handler by default and kills the process. A supervisor may
+/// send one as soon as the sender says that it listens.
+#[test]
+fn sighup_during_startup_reloads_instead_of_killing_the_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let ips = dir.path().join("ips.txt");
+    std::fs::write(&ips, "127.0.0.1\n").expect("write ips file");
+    let port = free_udp_port().to_string();
+    let proc = SenderProc::spawn(&[port.as_str(), "127.0.0.1", "9999", ips.to_str().unwrap()]);
+    assert!(
+        proc.wait_for_log("listening for SRT", START_TIMEOUT),
+        "sender never started; logs:\n{}",
+        proc.logs()
+    );
+    proc.signal("HUP");
+    assert!(
+        proc.wait_for_log("connection changes applied", START_TIMEOUT),
+        "the reload was lost; logs:\n{}",
+        proc.logs()
+    );
+}
+
 #[test]
 fn sigterm_exits_cleanly_and_promptly() {
     assert_signal_exits_cleanly("TERM", 15);

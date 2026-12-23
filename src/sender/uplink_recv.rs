@@ -13,8 +13,8 @@ use super::client_dedup::ClientDedup;
 /// Process one received uplink datagram.
 ///
 /// Updates the connection's protocol state and accumulates the receive-side
-/// effects (forward-to-client bytes, ACK/NAK/SRTLA-ACK sequence numbers, a
-/// deferred immediate-REG1 send) into a [`SrtlaIncoming`]. The one piece of
+/// effects (forward-to-client bytes, ACK/NAK/SRTLA-ACK sequence numbers, a due
+/// registration) into a [`SrtlaIncoming`]. The one piece of
 /// inline I/O it keeps is the latency-critical ACK fast-path: forwarding an SRT
 /// ACK straight to the downstream client rather than paying a channel hop.
 /// `client_dedup` decides which ACK and NAK copies reach the client at all;
@@ -67,13 +67,12 @@ pub(crate) async fn process_uplink_packet_at(
     if let Some(pt) = pt {
         if let Some(event) = reg.process_registration_packet(conn.conn_id, data, now) {
             match event {
-                RegistrationEvent::RegNgp => {
-                    // Answering REG_NGP with an immediate REG1 is deferred to
-                    // the shell: build the packet here (advancing reg state)
-                    // and stash it as an effect so this stays free of uplink I/O.
-                    if let Some(pkt) = reg.reg1_if_ngp_immediate(conn.conn_id, now) {
-                        incoming.reg1_send = Some(Box::new(pkt));
-                    }
+                RegistrationEvent::Advanced => {
+                    incoming.registration_due = true;
+                }
+                RegistrationEvent::NewGroup => {
+                    incoming.registration_due = true;
+                    incoming.new_group = true;
                 }
                 RegistrationEvent::Reg3 => {
                     conn.on_registered(now);
@@ -81,7 +80,7 @@ pub(crate) async fn process_uplink_packet_at(
                 RegistrationEvent::RegErr => {
                     conn.on_registration_error();
                 }
-                RegistrationEvent::Reg2 => {}
+                RegistrationEvent::Ignored => {}
             }
             return Ok(incoming);
         }

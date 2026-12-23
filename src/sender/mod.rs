@@ -21,8 +21,7 @@ pub(crate) use client_dedup::ClientDedup;
 use client_pin::ClientPin;
 // Re-export connection management functions for tests
 pub use connections::{
-    PendingConnectionChanges, apply_connection_changes, apply_link_weights,
-    create_connections_from_ips, recover_connection,
+    apply_connection_changes, apply_link_weights, create_connections_from_ips, recover_connection,
 };
 // Re-export public items used by tests
 pub use housekeeping::GLOBAL_TIMEOUT_MS;
@@ -95,6 +94,12 @@ pub async fn run_sender_with_config(
         ips_file,
         config.mode()
     );
+    // A SIGHUP kills a process that has no handler for it, and whoever started
+    // this one may reload the IP list before the uplinks are up. The stream keeps
+    // the signal until the event loop reads it.
+    #[cfg(unix)]
+    let mut sighup = signal(SignalKind::hangup())?;
+
     // Bind the local SRT listener FIRST, ahead of reading the ips file and
     // dialing any uplink. An encoder is typically pointed at this port the
     // moment the process is spawned, with no readiness handshake, so every
@@ -149,14 +154,6 @@ pub async fn run_sender_with_config(
 
     let mut reg = SrtlaRegistrationManager::new();
 
-    // Send the initial RTT probes the (pure) probing state machine emitted.
-    let probes = reg.start_probing(&mut connections, srtla_core::utils::now_ms());
-    for (conn_id, pkt) in probes {
-        if let Some(io) = conn_io.get(&conn_id) {
-            let _ = io.socket.send(&pkt).await;
-        }
-    }
-
     let (packet_tx, mut packet_rx) = create_uplink_channel();
     let mut reader_handles: HashMap<ConnectionId, ReaderHandle> = HashMap::new();
     sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
@@ -205,8 +202,6 @@ pub async fn run_sender_with_config(
     // past the all-failed window, and only then to follow the receiver hostname
     // to a genuinely new address. `--no-rehome` turns it off entirely.
     let mut rehome = RehomeGate::new(config.rehome_on_failure());
-    let receiver_resolver = crate::net::DnsResolver;
-    let mut pending_changes: Option<PendingConnectionChanges> = None;
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
@@ -214,9 +209,6 @@ pub async fn run_sender_with_config(
     // multiplier and in-flight cap; `loss_degraded` feeds the loss gate.
     let mut link_cc_controller = srtla_core::selection::link_cc::LinkCcController::new();
 
-    // Prepare SIGHUP stream (Unix only) or a never-completing future (non-Unix)
-    #[cfg(unix)]
-    let mut sighup = signal(SignalKind::hangup())?;
     // SIGTERM/SIGINT drive a graceful `Ok(())` return so the process exits 0
     // under a supervisor instead of dying to the default signal action.
     #[cfg(unix)]
@@ -227,14 +219,13 @@ pub async fn run_sender_with_config(
     // Main loop - run housekeeping frequently like C version
     // Run housekeeping once before entering the main event loop so we start in a clean state.
     {
-        let classic = config.mode().is_classic();
         if let Err(err) = handle_housekeeping(
             &mut connections,
             &mut conn_io,
             &mut reg,
             &mut seq_tracker,
             receiver_host,
-            classic,
+            &config.snapshot(),
             srtla_core::utils::now_ms(),
             &mut all_failed_at,
             &mut reader_handles,
@@ -286,8 +277,7 @@ pub async fn run_sender_with_config(
                                         &config_snap,
                                         &critical_window,
                                         packet_time_ms,
-                                    )
-                                    .await;
+                                    );
                                 }
                                 drain_packet_queue(
                                     &mut packet_rx,
@@ -344,7 +334,6 @@ pub async fn run_sender_with_config(
                         }
                     }
                     _ = housekeeping_timer.tick() => {
-                        let classic = config.mode().is_classic();
                         let tick_now_ms = srtla_core::utils::now_ms();
                         if let Err(err) = handle_housekeeping(
                             &mut connections,
@@ -352,7 +341,7 @@ pub async fn run_sender_with_config(
                             &mut reg,
                             &mut seq_tracker,
                             receiver_host,
-                            classic,
+                            &config.snapshot(),
                             tick_now_ms,
                             &mut all_failed_at,
                             &mut reader_handles,
@@ -400,27 +389,6 @@ pub async fn run_sender_with_config(
                             subscription_hub.publish_serialize("stats", &snap).await;
                         }
 
-                        if let Some(changes) = pending_changes.take()
-                            && let Some(new_ips) = changes.new_ips
-                        {
-                            info!("applying queued connection changes: {} IPs", new_ips.len());
-                            apply_connection_changes(
-                                &mut connections,
-                                &mut conn_io,
-                                &new_ips,
-                                &changes.new_weights,
-                                &changes.receiver_host,
-                                changes.receiver_port,
-                                &mut last_selected_idx,
-                                &mut seq_tracker,
-                                &binder,
-                                &receiver_resolver,
-                                &mut reg,
-                            ).await;
-                            info!("connection changes applied successfully");
-                            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-                        }
-
                         status_elapsed_ms = status_elapsed_ms.saturating_add(HOUSEKEEPING_INTERVAL_MS);
                         if status_elapsed_ms >= STATUS_LOG_INTERVAL_MS {
                             log_connection_status(&connections, &conn_io, last_selected_idx, &config);
@@ -448,7 +416,7 @@ pub async fn run_sender_with_config(
                     _ = &mut batch_flush_sleep, if batch_flush_armed => {
                         batch_flush_armed = false;
                         let now = srtla_core::utils::now_ms();
-                        flush_all_batches_at(&mut connections, &conn_io, &mut seq_tracker, now).await;
+                        flush_all_batches_at(&mut connections, &conn_io, &mut seq_tracker, now);
                         for c in connections.iter_mut() {
                             c.expire_pending_naks(now);
                         }
@@ -464,7 +432,7 @@ pub async fn run_sender_with_config(
             info!("received SIGHUP - evaluating uplink IP reload from {}", ips_file);
             // Guard against a reload that resolves to zero usable IPs (missing,
             // empty, or all-garbage file): refuse it and keep the current links
-            // up rather than queuing an empty list, which would tear down every
+            // up rather than applying an empty list, which would tear down every
             // connection in apply_connection_changes. Mirrors the C sender.
             match reload::analyze_ip_reload(ips_file) {
                 reload::IpReload::Apply { ips, weights, first_invalid_line } => {
@@ -473,16 +441,23 @@ pub async fn run_sender_with_config(
                             "ips file has an invalid entry starting at line {line}; applying valid IPs only"
                         );
                     }
-                    info!(
-                        "uplink IP changes queued for next processing cycle: {}",
-                        describe_weights(&ips, &weights)
-                    );
-                    pending_changes = Some(PendingConnectionChanges {
-                        new_ips: Some(ips),
-                        new_weights: weights,
-                        receiver_host: receiver_host.to_string(),
+                    info!("applying uplink IPs: {}", describe_weights(&ips, &weights));
+                    apply_connection_changes(
+                        &mut connections,
+                        &mut conn_io,
+                        &ips,
+                        &weights,
+                        receiver_host,
                         receiver_port,
-                    });
+                        &mut last_selected_idx,
+                        &mut seq_tracker,
+                        &binder,
+                        &crate::net::DnsResolver,
+                        &mut reg,
+                    )
+                    .await;
+                    info!("connection changes applied successfully");
+                    sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
                 }
                 reload::IpReload::Refuse(reason) => {
                     warn!(

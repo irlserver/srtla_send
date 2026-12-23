@@ -31,8 +31,7 @@
 //! 3. The per-process rate limit allows it: at most one probe+re-home attempt
 //!    per [`REHOME_MIN_INTERVAL_MS`].
 //!
-//! Nothing about the wire changes: the move is a plain RTT probe followed by the
-//! standard REG1/REG2/REG3 flow, indistinguishable to the C reference receiver,
+//! Nothing about the wire changes: the move is the standard registration flow, indistinguishable to the C reference receiver,
 //! BELABOX, or irlserver `srtla_rec` from a sender that just started.
 //!
 //! # Composing with a SIGHUP IP reload
@@ -56,7 +55,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use super::connections::{
-    pinned_remotes, rebuild_uplink_socket, receiver_moved, recover_connection,
+    pinned_remotes, rebuild_uplink_socket, receiver_moved, recover_connection, send_registration,
 };
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
@@ -187,8 +186,7 @@ impl RehomeGate {
             packet_tx,
             &fresh,
             now,
-        )
-        .await;
+        );
         self.rehomes = self.rehomes.saturating_add(1);
         true
     }
@@ -217,7 +215,7 @@ impl RehomeGate {
 ///
 /// An uplink whose family the answer no longer offers is dropped from the bond:
 /// it has nothing it could send to, and keeping it would leave a socketless
-/// participant in the positional probe and REG1 state below. A later IP-list
+/// participant in the handshake below. A later IP-list
 /// reload that names it dials it fresh.
 ///
 /// All-or-nothing in the sense that matters: the remote swap happens for the
@@ -227,7 +225,7 @@ impl RehomeGate {
 /// address. The bond can never end up half on one receiver instance and half on
 /// another.
 #[allow(clippy::too_many_arguments)]
-async fn rehome_bond(
+fn rehome_bond(
     connections: &mut SmallVec<SrtlaConnection, 4>,
     conn_io: &mut ConnIoMap,
     reg: &mut SrtlaRegistrationManager,
@@ -259,42 +257,39 @@ async fn rehome_bond(
         },
     );
 
+    // Start the handshake over. `reset_for_rehome` keeps our half of the SRTLA id
+    // (so a receiver deriving its half deterministically reissues the same full id
+    // and a load balancer keeps tracking one group). The uplinks then register
+    // exactly like those of a fresh sender.
+    reg.reset_for_rehome();
+
     // Pass 2 — rebuild each socket against the new remote, reset the link's
-    // protocol state, drop its sequence-tracker ownership and respawn its
-    // reader, exactly as the per-uplink reconnect does.
+    // protocol state, drop its sequence-tracker ownership, respawn its reader and
+    // register it.
     for conn in connections.iter_mut() {
-        match conn_io.get_mut(&conn.conn_id) {
-            Some(io) => match rebuild_uplink_socket(conn, io, seq_tracker, now) {
-                Ok(()) => restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx),
-                Err(e) => {
-                    warn!(
-                        "{}: failed to rebuild socket for re-home ({e}); leaving it to the \
-                         reconnect path, which will dial the re-homed address",
-                        conn.label
-                    );
-                    recover_connection(conn, seq_tracker);
-                }
-            },
-            None => {
+        // Without this the next tick could replace the new socket while the
+        // answers to its first REG2 are on their way.
+        conn.record_reconnect_attempt(now);
+        let rebuilt = match conn_io.get_mut(&conn.conn_id) {
+            Some(io) => rebuild_uplink_socket(conn, io, seq_tracker, now)
+                .map(|()| restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx)),
+            None => Err(anyhow::anyhow!("it has no I/O entry")),
+        };
+        match rebuilt {
+            Ok(()) => send_registration(conn, conn_io, reg),
+            Err(e) => {
                 warn!(
-                    "{}: no I/O entry to re-home; marking for recovery",
+                    "{}: failed to rebuild socket for re-home ({e}); leaving it to the reconnect \
+                     path, which will dial the re-homed address",
                     conn.label
                 );
                 recover_connection(conn, seq_tracker);
+                // Its socket still points at the old receiver. An answer from there
+                // would pull the bond back.
+                if let Some(reader) = reader_handles.remove(&conn.conn_id) {
+                    reader.handle.abort();
+                }
             }
-        }
-    }
-
-    // Pass 3 — start the handshake over. `reset_for_rehome` keeps our half of
-    // the SRTLA id (so a receiver deriving its half deterministically reissues
-    // the same full id and a load balancer keeps tracking one group) and wipes
-    // everything else back to pre-REG1, including the probing state machine.
-    // Re-probing then picks the REG1 target by RTT just like a fresh start.
-    reg.reset_for_rehome();
-    let probes = reg.start_probing(connections, now);
-    for (conn_id, pkt) in probes {
-        if let Some(io) = conn_io.get(&conn_id) {
-            let _ = io.socket.send(&pkt).await;
         }
     }
 }
@@ -468,17 +463,13 @@ mod tests {
     async fn re_home_preserves_our_id_half_and_resets_to_pre_reg1() {
         let mut bond = Bond::new(addr(1)).await;
 
-        // Model a bond that had fully registered against the old receiver: the
-        // server half of the id is filled in, a REG3 grant is armed, a REG1
-        // target is picked and the probing state machine has completed.
+        // Model a bond that had fully registered against the old receiver, lost it,
+        // and has a REG1 unanswered.
         let client_half: Vec<u8> = bond.reg.srtla_id()[..srtla_protocol::SRTLA_ID_LEN / 2].to_vec();
         bond.reg.srtla_id[srtla_protocol::SRTLA_ID_LEN / 2..].fill(0xab);
-        bond.reg.arm_reg3_gate(0);
-        bond.reg.set_reg1_target_conn(Some(1));
-        bond.reg.set_pending_reg2_conn(Some(1));
-        bond.reg.set_broadcast_reg2_pending(true);
-        bond.reg.update_active_connections(&bond.connections);
-        assert!(bond.reg.active_connections() > 0);
+        let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+        bond.reg.process_registration_packet(1, &ngp, now_ms());
+        bond.reg.set_active_connections(1);
 
         let resolver = StubResolver::new(vec![Some(vec![addr(9)])]);
         let mut gate = RehomeGate::with_resolver(true, resolver);
@@ -498,12 +489,12 @@ mod tests {
         );
 
         assert_eq!(bond.reg.pending_reg2_conn(), None);
-        assert!(!bond.reg.broadcast_reg2_pending());
-        assert!(!bond.reg.is_awaiting_reg3(0), "REG3 grants must be revoked");
         assert_eq!(bond.reg.active_connections(), 0);
         assert!(
-            bond.reg.is_probing(),
-            "the bond must re-probe and then re-register from REG1"
+            bond.connections
+                .iter()
+                .all(|c| bond.reg.is_awaiting_reg3(c.conn_id)),
+            "every uplink sent a REG2, like those of a fresh sender"
         );
     }
 
@@ -592,9 +583,42 @@ mod tests {
         for (idx, conn) in bond.connections.iter().enumerate() {
             assert!(
                 bond.conn_io.contains_key(&conn.conn_id),
-                "probe slot {idx} must have a socket to answer on"
+                "uplink {idx} must have a socket to answer on"
             );
         }
+    }
+
+    /// Its old socket still reaches the old receiver, whose answer would pull the
+    /// bond back.
+    #[tokio::test]
+    async fn an_uplink_without_a_new_socket_neither_asks_nor_hears_the_old_receiver() {
+        struct Fails;
+        impl crate::net::UplinkBinder for Fails {
+            fn bind(&self, _: &socket2::Socket, _: IpAddr) -> anyhow::Result<()> {
+                anyhow::bail!("the interface is down")
+            }
+        }
+        let mut bond = Bond::new(addr(1)).await;
+        let (packet_tx, _packet_rx) = create_uplink_channel();
+        let ids = [bond.connections[0].conn_id, bond.connections[1].conn_id];
+        for conn in &bond.connections {
+            let socket = bond.conn_io[&conn.conn_id].socket.clone();
+            restart_reader_for(conn, socket, &mut bond.reader_handles, &packet_tx);
+        }
+        bond.conn_io.get_mut(&ids[0]).unwrap().binder = Arc::new(Fails);
+
+        let resolver = StubResolver::new(vec![Some(vec![addr(2)])]);
+        let mut gate = RehomeGate::with_resolver(true, resolver);
+        assert!(run_try_rehome(&mut bond, &mut gate, now_ms()).await);
+        for (id, moved) in [(ids[0], false), (ids[1], true)] {
+            assert_eq!(bond.reg.is_awaiting_reg3(id), moved);
+            assert_eq!(bond.reader_handles.contains_key(&id), moved);
+        }
+        assert_eq!(
+            bond.remotes(),
+            vec![addr(2)],
+            "its next socket dials the new one"
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
 use smallvec::SmallVec;
-use srtla_protocol::SRTLA_TYPE_REG1_LEN;
 
 #[derive(Default)]
 pub struct SrtlaIncoming {
@@ -8,12 +7,11 @@ pub struct SrtlaIncoming {
     pub nak_numbers: SmallVec<u32, 8>,
     pub srtla_ack_numbers: SmallVec<u32, 16>,
     pub read_any: bool,
-    /// REG1 to transmit on THIS connection's socket, produced when a REG_NGP
-    /// arrived and the registration driver wants an immediate answer. The shell
-    /// sends it after `process_packet` returns, keeping the receive path free of
-    /// uplink I/O. Boxed so this rare field does not inflate every per-packet
-    /// `SrtlaIncoming` stack frame by 258 bytes.
-    pub reg1_send: Option<Box<[u8; SRTLA_TYPE_REG1_LEN]>>,
+    /// The group handshake moved on, so every uplink has to send what
+    /// `SrtlaRegistrationManager::packet_for` returns for it.
+    pub registration_due: bool,
+    /// The receiver created a new group and has forgotten every uplink.
+    pub new_group: bool,
     /// TSBPD receive delay (ms) the far-end SRT listener declared in its
     /// handshake response, when one just crossed this link. Session-scoped
     /// rather than per-link: the shell stores it on the shared config, where the

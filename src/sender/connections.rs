@@ -17,13 +17,30 @@ use crate::net::{
     select_remote_for_source,
 };
 
-pub struct PendingConnectionChanges {
-    pub new_ips: Option<SmallVec<IpAddr, 4>>,
-    /// Normalised operator weight per entry of `new_ips` (same order). Empty =
-    /// every link weight 1.
-    pub new_weights: SmallVec<u8, 4>,
-    pub receiver_host: String,
-    pub receiver_port: u16,
+/// Send what this uplink needs to get registered, if anything.
+pub fn send_registration(
+    conn: &SrtlaConnection,
+    conn_io: &ConnIoMap,
+    reg: &mut SrtlaRegistrationManager,
+) {
+    let Some(pkt) = reg.packet_for(conn.conn_id) else {
+        return;
+    };
+    if let Some(io) = conn_io.get(&conn.conn_id)
+        && let Err(e) = io.socket.send(&pkt)
+    {
+        debug!("{}: failed to send a registration: {e}", conn.label);
+        reg.send_failed(conn.conn_id);
+    }
+}
+
+/// Tell the handshake how many registered uplinks the receiver answers.
+pub(super) fn count_answered(
+    connections: &[SrtlaConnection],
+    reg: &mut SrtlaRegistrationManager,
+    now: u64,
+) {
+    reg.set_active_connections(connections.iter().filter(|c| c.is_answered(now)).count());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,7 +84,7 @@ pub async fn apply_connection_changes(
         // Remove entries for removed connections from the ring buffer and drop
         // their I/O half. Keyed by the stable conn_id, so this stays correct no
         // matter how `retain` shuffled the connections vec's indices.
-        reg.forget_connections(&removed_conn_ids, now_ms());
+        reg.forget_connections(&removed_conn_ids);
         for conn_id in removed_conn_ids {
             seq_tracker.remove_connection(conn_id);
             conn_io.remove(&conn_id);
@@ -110,20 +127,10 @@ pub async fn apply_connection_changes(
         )
         .await;
         let added_count = new_connections.len();
-        let added_ids: SmallVec<u64, 4> = new_connections.iter().map(|c| c.conn_id).collect();
-        connections.append(&mut new_connections);
-
-        // Into a registered bond, register the new uplinks now instead of
-        // leaving them to the initial-registration timeout.
-        if let Some(pkt) = reg.reg2_for_added_uplinks(&added_ids) {
-            for conn_id in &added_ids {
-                if let Some(io) = conn_io.get(conn_id)
-                    && let Err(e) = io.socket.send(&pkt).await
-                {
-                    warn!("failed to send REG2 to added uplink {conn_id:x}: {e:?}");
-                }
-            }
+        for conn in new_connections.iter() {
+            send_registration(conn, conn_io, reg);
         }
+        connections.append(&mut new_connections);
 
         if added_count > 0 {
             info!("added {} new connections", added_count);
@@ -206,7 +213,7 @@ pub async fn create_connections_from_ips(
     let mut connections = SmallVec::new();
     for ip in ips {
         let dialed = match select_remote_for_source(answers, *ip) {
-            Ok(remote) => connect_uplink(*ip, remote, receiver_host, receiver_port, binder).await,
+            Ok(remote) => connect_uplink(*ip, remote, receiver_host, receiver_port, binder),
             Err(e) => Err(e),
         };
         match dialed {
@@ -228,7 +235,7 @@ pub async fn create_connections_from_ips(
 /// Open a UDP socket bound to `ip`, steered onto its egress by `binder`, and
 /// pair it with a fresh socket-free [`SrtlaConnection`]. The connection and its
 /// [`ConnIo`] share a `conn_id` so the shell can key the I/O map by it.
-async fn connect_uplink(
+fn connect_uplink(
     ip: IpAddr,
     remote: SocketAddr,
     receiver_host: &str,
@@ -272,7 +279,7 @@ pub fn recover_connection(conn: &mut SrtlaConnection, seq_tracker: &mut Sequence
 /// reset the connection's protocol state. The pure state reset lives on
 /// [`SrtlaConnection::reset_for_reconnect`]; only the socket work is here. The
 /// caller must respawn the reader from the new `io.socket`.
-pub async fn reconnect_uplink(
+pub fn reconnect_uplink(
     conn: &mut SrtlaConnection,
     io: &mut ConnIo,
     receiver_host: &str,
@@ -575,7 +582,6 @@ mod tests {
         }
         connections[0].connected = true;
         let mut reg = SrtlaRegistrationManager::new();
-        reg.update_active_connections(&connections);
         let added: IpAddr = "127.0.0.1".parse().unwrap();
         let new_ips = [connections[0].local_ip, connections[1].local_ip, added];
         let resolver = crate::net::StubResolver::new(vec![]);
@@ -604,13 +610,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reload_into_a_forming_bond_leaves_registration_to_the_broadcast() {
+    async fn reload_leaves_an_added_uplink_alone_while_a_reg1_is_unanswered() {
         let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (mut connections, mut conn_io) = pinned_bond().await;
         for conn in connections.iter_mut() {
             conn_io.get_mut(&conn.conn_id).unwrap().remote = receiver.local_addr().unwrap();
         }
         let mut reg = SrtlaRegistrationManager::new();
+        let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+        reg.process_registration_packet(connections[0].conn_id, &ngp, now_ms());
         let added: IpAddr = "127.0.0.1".parse().unwrap();
         let new_ips = [connections[0].local_ip, connections[1].local_ip, added];
         let resolver = crate::net::StubResolver::new(vec![]);
@@ -635,8 +643,28 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(200), receiver.recv_from(&mut buf))
                 .await
                 .is_err(),
-            "nothing sent before the group exists"
+            "the answer brings a new id, and then every uplink sends it"
         );
+    }
+
+    /// Nothing will answer a REG1 that the socket did not take.
+    #[tokio::test]
+    async fn a_refused_reg1_does_not_hold_up_the_others() {
+        let (connections, mut conn_io) = pinned_bond().await;
+        let [first, second] = [connections[0].conn_id, connections[1].conn_id];
+        // An IPv4 socket cannot send to an IPv6 address.
+        let sock = create_uplink_socket("127.0.0.1".parse().unwrap()).unwrap();
+        conn_io.get_mut(&first).unwrap().socket =
+            Arc::new(BatchUdpSocket::new(sock, "[::1]:9".parse().unwrap()).unwrap());
+        let mut reg = SrtlaRegistrationManager::new();
+        let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+        reg.process_registration_packet(first, &ngp, now_ms());
+        assert_eq!(reg.pending_reg2_conn(), Some(first));
+
+        send_registration(&connections[0], &conn_io, &mut reg);
+
+        reg.process_registration_packet(second, &ngp, now_ms());
+        assert_eq!(reg.pending_reg2_conn(), Some(second));
     }
 
     fn remote_via(
@@ -830,7 +858,7 @@ mod tests {
         let entry = &io[&connections[0].conn_id];
         let local = entry.socket.get_ref().local_addr().unwrap();
         assert!(local.is_ipv4(), "bound as {local}");
-        entry.socket.send(b"hello").await.unwrap();
+        entry.socket.send(b"hello").unwrap();
         let mut buf = [0u8; 16];
         let (n, from) = tokio::time::timeout(
             std::time::Duration::from_secs(2),

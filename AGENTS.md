@@ -92,7 +92,7 @@ crates/
     src/connection/      SrtlaConnection, ack_nak, rtt, bitrate, incoming, congestion/,
                          reconnection, batch_send, stall_gate
     src/selection/       classic, enhanced, classifier, link_cc, quality
-    src/registration/    REG1/REG2/REG3 state machine, probing
+    src/registration.rs  REG1/REG2/REG3 group handshake
     src/config_snapshot.rs, mode.rs, priority.rs, seq.rs, kalman.rs, ewma.rs, windowed_min.rs,
     utils.rs, test_helpers.rs (test or test-internals)
   srtla-protocol/        stateless wire format: constants, keepalive, registration, srt, srtla_ack
@@ -132,7 +132,7 @@ The workspace splits policy from I/O. `srtla-core` holds all scheduling and conn
 
 - `connection`: `SrtlaConnection` and its per-link state (ACK/NAK, RTT, bitrate, congestion, reconnection, batch send)
 - `selection`: link selection (`classic`, `enhanced`, `classifier`, `link_cc`, `quality`)
-- `registration`: REG1/REG2/REG3 state machine, plus the REG2 probes that pick the lowest-RTT link for the first REG1
+- `registration`: the REG1/REG2/REG3 group handshake. `packet_for` is the only place that decides what an uplink sends to get registered
 - `config_snapshot`: `ConfigSnapshot` and the scheduler tunables
 - `mode`: `SchedulingMode` (`Classic`, `Enhanced`)
 - `priority`: `CriticalWindow`, the state behind the priority sidecar
@@ -181,7 +181,7 @@ rustfmt.toml uses unstable options, so formatting runs on nightly (`cargo +night
 
 - Constants: `SCREAMING_SNAKE_CASE` (e.g., `NAK_SEARCH_LIMIT`, `MIN_SWITCH_INTERVAL_MS`)
 - Structs: `PascalCase` (e.g., `SrtlaConnection`, `SequenceTrackingEntry`)
-- Functions: `snake_case` (e.g., `handle_srt_packet`, `select_connection_idx`)
+- Functions: `snake_case` (e.g., `handle_srt_datagram`, `select_connection_idx`)
 - Modules: `snake_case`
 
 ### Code Patterns
@@ -219,10 +219,64 @@ is timed out, and measures elapsed-time-*since*-failure against
 `GLOBAL_TIMEOUT_MS`. It must never be re-derived from process uptime: that made a
 transient all-down blip trip the timeout the instant uptime exceeded the window.
 
-### Reconnect pacing for an established link
+### Group handshake (`srtla_core::registration`)
 
-`ReconnectionState` in `srtla-core` paces the socket rebuild and REG2 that
-housekeeping sends for a timed-out link that has registered before.
+An uplink the receiver does not answer sends a REG2 with the id we have, the
+first REG_NGP makes its uplink send a REG1, and the REG2 that answers it goes out
+on every uplink at once.
+
+- **No separate RTT probe.** All first REG2s leave together, so the first REG_NGP
+  comes from the uplink with the lowest round trip.
+- **REG_NGP starts a new group only when** no registered uplink is answered, no
+  REG1 is unanswered, and `REG3_TIMEOUT` has passed since the last new id. The
+  last condition drops late answers to REG2s with the old id. Acting on one would
+  create a second group and split the bond.
+- **A REG1 is sent once.** `srtla_rec` answers a REG1 it has already served with
+  REG_ERR, which undoes that link's registration, so a repeat breaks every link
+  whose round trip is longer than the repeat interval. After `REG2_TIMEOUT` the
+  next REG_NGP picks an uplink again.
+- **A silent receiver still gets a REG1.** Not every receiver has public source,
+  so REG_NGP is not guaranteed. If nothing has answered 2 s after the start, one
+  uplink sends a REG1 anyway, a different one each time. It does not hold up the
+  others, because that uplink may be a modem without coverage.
+- **A new group means no link is registered.** The receiver has forgotten them
+  all, so the REG2 with the new id resets every registered link.
+- **No socket is rebuilt while an answer to it is due** (`is_answer_due`): the REG2
+  to a REG1, or the REG3 to a REG2 with a new id. A new socket would throw the
+  answer away.
+- **A forged or repeated REG3 or REG_ERR is ignored completely.** It is not a sign
+  of life, or it could keep a dead link from being repaired.
+
+### Uplink sends never wait
+
+One task serves every uplink, so waiting for room in one socket's send buffer
+stops the whole bond. At 25 Mbit/s one stalled modem silenced the healthy link
+for more than 6 s, longer than SRT keeps a session. Every uplink send is
+therefore a plain non-blocking syscall.
+
+- **What the kernel refuses stays queued on that link** (`EWOULDBLOCK`,
+  `ENOBUFS`) and goes out with a later flush. Dropping it would lose packets in
+  every short burst on a single link.
+- **A refused packet still counts against the link.** Its load is what is in
+  flight plus what is queued (`SrtlaConnection::load_packets`), and the score, the
+  in-flight cap and the stall gate all use that. The link also owes delivery proof
+  for a packet from the moment it is queued. If only sent packets counted, a link
+  that takes nothing would look idle and keep getting packets.
+- **A refused packet that another link has delivered is not sent.** A link that
+  recovers would otherwise start with a burst nobody needs.
+- **The queue holds at most 256 packets.** With other links in the bond, traffic
+  moves away long before that. A stalled link that is alone drops what comes
+  after.
+- **A full buffer is congestion, not a broken socket.** It must not put the link
+  into recovery.
+
+Loopback never fills a send buffer. The unit tests cover the queue through the
+`send` closure of `SrtlaConnection::flush_batch`, but a real stall shows only on
+Linux with a rate limit (`tc`) on the uplink.
+
+### Reconnect pacing
+
+`ReconnectionState` in `srtla-core` paces the socket rebuilds of a timed-out link.
 
 - **4 attempts at 1 s, then 5 s per attempt.** SRT drops the session after 5 s
   of silence, so a sub-second blip must be retried on the next housekeeping
@@ -230,32 +284,35 @@ housekeeping sends for a timed-out link that has registered before.
   modem with a multi-second RTT time to answer: each retry rebuilds the socket,
   which drops any reply still in flight. There is no exponential backoff,
   because a link that comes back after minutes of outage must not wait minutes
-  more.
+  more. A link that never registered has no session to save and starts at 5 s.
 - **Only REG3 resets the count.** A successful socket rebuild only proves the
   local bind worked. If the rebuild reset the count, a link whose path stays
-  dead would stay in the fast attempts forever.
+  dead would stay in the fast attempts forever. A rebuild does not restart the
+  startup grace either, because a link in its grace does not count as failed and
+  the all-links-failed timeout would never start.
 - **Half a tick of slack.** Attempts are stamped with the time their tick was
   serviced, so a strict `>= 1000` check misses by a few ms whenever one tick
   runs late. The retry then slips a whole tick.
 
-### In-place refresh of a silent registered link
+### Registration of an unanswered link in place
 
-A registered link that has heard nothing for 1.5 s (longer on a slow link: one
-second plus two round trips) re-sends its REG2 on the socket it has, once per
-housekeeping tick, until it hears something or times out.
+A link the receiver does not answer sends its registration once per housekeeping
+tick on the socket it has. A link is answered while it is registered and has heard
+something in the last 1.5 s (longer on a slow link: one second plus two round
+trips).
 
 - **Why before the timeout.** A carrier NAT can give a working link a new
   outside address. Receivers drop everything from an address they do not know,
   without an answer, until a REG2 names it. When all uplinks are affected at
   once, waiting for the 5 s connection timeout always loses the SRT session,
   because SRT gives up after 5 s of silence. The trigger must stay early enough
-  that a refresh or two fit in before that.
+  that a REG2 or two fit in before that. The same REG2 finds out that the
+  receiver has lost the group.
 - **Same socket.** A new socket would throw away answers still on their way, and
   would take up another of the receiver's per-group connection slots.
 - **REG3 on a registered link resets nothing.** `on_registered` only records the
   sign of life. The packets in flight, window, congestion state and stall gate
   still describe that path.
-- **Not while a REG1 is unanswered**, because its answer changes the group id.
 
 ### Whole-bond re-home (`sender::rehome`, `--no-rehome` to disable)
 
@@ -294,7 +351,7 @@ uplink to the new address together and re-register from scratch.
   and a load balancer keeps tracking one continuous group. The discarded half is
   re-randomized, not zeroed, so the REG1 is byte-shaped exactly like a fresh
   sender's.
-- **Wire compatibility.** Standard RTT probe → REG1/REG2/REG3 only. No new packet
+- **Wire compatibility.** Plain REG2/REG_NGP/REG1/REG2/REG3 only. No new packet
   types and no registration-timing changes: a re-home must be indistinguishable
   from a fresh sender start to the C reference receiver, BELABOX, and irlserver
   `srtla_rec`.

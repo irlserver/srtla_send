@@ -6,13 +6,14 @@ use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_core::selection::select_connection_idx;
 use srtla_core::seq::srt_ack_last_acked;
+use srtla_protocol::{ControlPacket, SRTLA_TYPE_REG_NGP};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, trace, warn};
 
 use super::client_dedup::ClientDedup;
 use super::client_pin::{ClientPin, ClientVerdict};
-use super::connections::recover_connection;
+use super::connections::{count_answered, recover_connection, send_registration};
 use super::no_link_log::{NoLinkLog, log_event};
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIoMap, UplinkPacket};
@@ -289,6 +290,11 @@ pub(crate) async fn handle_uplink_packet_at(
         return;
     }
     if let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) {
+        // Only now matters here. A link can go silent or be heard again, and a
+        // reload can remove it, since the last tick counted.
+        if ControlPacket::packet_type(&packet.bytes) == Some(SRTLA_TYPE_REG_NGP) {
+            count_answered(connections, reg, now_ms);
+        }
         match super::uplink_recv::process_uplink_packet_at(
             &mut connections[idx],
             reg,
@@ -301,16 +307,16 @@ pub(crate) async fn handle_uplink_packet_at(
         )
         .await
         {
-            Ok(mut incoming) => {
-                // Flush the deferred immediate-REG1 effect on this link's socket.
-                if let Some(pkt) = incoming.reg1_send.take()
-                    && let Some(io) = conn_io.get(&connections[idx].conn_id)
-                    && let Err(e) = io.socket.send(&*pkt).await
-                {
-                    warn!(
-                        "{}: failed to send immediate REG1: {e}",
-                        connections[idx].label
-                    );
+            Ok(incoming) => {
+                if incoming.registration_due {
+                    for conn in connections.iter_mut() {
+                        // The receiver drops its payload until it registers again,
+                        // and nothing in flight will be acknowledged.
+                        if incoming.new_group && conn.connected {
+                            conn.mark_for_recovery();
+                        }
+                        send_registration(conn, conn_io, reg);
+                    }
                 }
                 // The SRT peer told us how deep its receive buffer is. That is
                 // the deadline every link is judged against, so it belongs on
@@ -502,7 +508,7 @@ pub(crate) fn choose_link(
 /// Handle one incoming local SRT datagram using the caller's batch timestamp
 /// and config snapshot.
 #[allow(clippy::too_many_arguments)]
-pub async fn handle_srt_datagram(
+pub fn handle_srt_datagram(
     pkt: &[u8],
     src: SocketAddr,
     connections: &mut [SrtlaConnection],
@@ -521,7 +527,7 @@ pub async fn handle_srt_datagram(
         return;
     }
 
-    let session_isn = srtla_protocol::ControlPacket::parse_session_start(pkt);
+    let session_isn = ControlPacket::parse_session_start(pkt);
     let previous = client_pin.addr();
     match client_pin.admit(src, session_isn.is_some(), packet_time_ms) {
         ClientVerdict::Drop => {
@@ -561,8 +567,7 @@ pub async fn handle_srt_datagram(
                 last_selected_idx,
                 seq_tracker,
                 packet_time_ms,
-            )
-            .await;
+            );
         }
         return;
     }
@@ -590,8 +595,7 @@ pub async fn handle_srt_datagram(
             last_selected_idx,
             seq_tracker,
             packet_time_ms,
-        )
-        .await;
+        );
         if let Some(probe_seq) = seq {
             send_stall_probes(
                 sel_idx,
@@ -601,8 +605,7 @@ pub async fn handle_srt_datagram(
                 conn_io,
                 seq_tracker,
                 packet_time_ms,
-            )
-            .await;
+            );
         }
     } else if let Some(event) = no_link_log.on_dropped(packet_time_ms) {
         log_event(event, src);
@@ -610,7 +613,7 @@ pub async fn handle_srt_datagram(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn forward_via_connection(
+pub fn forward_via_connection(
     sel_idx: usize,
     pkt: &[u8],
     seq: Option<u32>,
@@ -676,7 +679,7 @@ pub async fn forward_via_connection(
         // the size threshold, so it does not bring back the one-packet batches
         // a flush on every link switch would emit.
         for (i, conn) in connections.iter_mut().enumerate() {
-            if i == sel_idx || !conn.has_batch_work(packet_time_ms) {
+            if i == sel_idx || !conn.has_queued_packets() {
                 continue;
             }
             if let Some(io) = conn_io.get(&conn.conn_id) {
@@ -686,14 +689,13 @@ pub async fn forward_via_connection(
                     seq_tracker,
                     "ordering flush",
                     packet_time_ms,
-                )
-                .await;
+                );
             }
         }
 
         if let Some(io) = conn_io.get(&connections[sel_idx].conn_id) {
             let conn = &mut connections[sel_idx];
-            flush_connection(conn, &io.socket, seq_tracker, "batch flush", packet_time_ms).await;
+            flush_connection(conn, &io.socket, seq_tracker, "batch flush", packet_time_ms);
         }
     }
 }
@@ -726,7 +728,7 @@ pub async fn forward_via_connection(
 /// arrival link first, and the probe is recorded in that link's own
 /// sweep-proof probe log (see `SrtlaConnection::queue_probe_packet`) rather
 /// than the packet log a cumulative ACK would prune it from.
-async fn send_stall_probes(
+fn send_stall_probes(
     sel_idx: usize,
     pkt: &[u8],
     probe_seq: u32,
@@ -754,72 +756,43 @@ async fn send_stall_probes(
                 seq_tracker,
                 "probe batch flush",
                 packet_time_ms,
-            )
-            .await;
+            );
         }
     }
 }
 
-/// Drain a connection's batch queue and transmit it on the link's socket.
+/// Send one link's batch queue on its socket and, if the socket fails, put the
+/// link into recovery.
 ///
-/// The pure `take_batch` half (queue drain + in-flight registration) lives on
-/// `SrtlaConnection`; this is the I/O half. `BatchUdpSocket` stamps its own
-/// `last_sent_ms` once the kernel accepts datagrams.
+/// The single place a batch flush may fail. All three flush paths (threshold,
+/// probe, and the periodic timer) funnel through here so none can forget the
+/// recovery. A full send buffer is not a failure: the packets stay queued (see
+/// [`SrtlaConnection::flush_batch`]).
 ///
-/// Errors are not handled here — every caller goes through [`flush_connection`],
-/// which owns the recovery arm.
-async fn send_connection_batch(
-    conn: &mut SrtlaConnection,
-    socket: &crate::net::BatchUdpSocket,
-    now: u64,
-) -> Result<(), crate::net::BatchSendError> {
-    let batch = conn.take_batch(now);
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let result = {
-        let bufs = batch.datagrams();
-        crate::net::send_all_datagrams(socket, &bufs).await
-    };
-    conn.recycle_batch(batch);
-    result?;
-    Ok(())
-}
-
-/// Flush one link's batch and, if the socket refuses it, put the link into
-/// recovery.
-///
-/// The single place a batch flush may fail. `take_batch` registers the whole
-/// drained batch as in-flight *before* the I/O is attempted, and only
-/// `mark_for_recovery` clears those registrations again — so a flush path that
-/// merely logs its error leaves phantom in-flight packets that quietly crush the
-/// link's score for as long as it stays up. All three flush paths (threshold,
-/// probe, and the periodic timer) funnel through here so none can forget.
-///
-/// The unconfirmed remainder of a partial send is dropped deliberately, not
-/// re-queued: recovery resets the link to `Registering` with a cold window and
-/// an empty queue, so bytes pushed back onto it would be aimed at a path that is
-/// being torn down. SRT's own NAK/retransmit refills the hole over whichever
-/// links are healthy, which is exactly what should carry it.
-async fn flush_connection(
+/// After a failure the rest of the batch is dropped deliberately: recovery resets
+/// the link to `Registering` with a cold window and an empty queue, so bytes kept
+/// on it would be aimed at a path that is being torn down. SRT's own
+/// NAK/retransmit refills the hole over whichever links are healthy, which is
+/// exactly what should carry it.
+fn flush_connection(
     conn: &mut SrtlaConnection,
     socket: &crate::net::BatchUdpSocket,
     seq_tracker: &mut SequenceTracker,
     what: &str,
     now: u64,
 ) {
-    if let Err(e) = send_connection_batch(conn, socket, now).await {
+    let flushed = conn.flush_batch(now, |datagrams| {
+        crate::net::send_all_datagrams(socket, datagrams)
+    });
+    if let Err(e) = flushed {
         warn!("{}: {what} failed, marking for recovery: {}", conn.label, e);
         recover_connection(conn, seq_tracker);
     }
 }
 
 /// Flush all connection batches (called on timer or when needed)
-///
-/// Optimized with early exit: first check if any connection has queued packets
-/// before iterating.
 #[cfg(test)]
-pub async fn flush_all_batches(
+pub fn flush_all_batches(
     connections: &mut [SrtlaConnection],
     conn_io: &ConnIoMap,
     seq_tracker: &mut SequenceTracker,
@@ -829,37 +802,20 @@ pub async fn flush_all_batches(
         conn_io,
         seq_tracker,
         srtla_core::utils::now_ms(),
-    )
-    .await;
+    );
 }
 
-pub(crate) async fn flush_all_batches_at(
+pub(crate) fn flush_all_batches_at(
     connections: &mut [SrtlaConnection],
     conn_io: &ConnIoMap,
     seq_tracker: &mut SequenceTracker,
     now: u64,
 ) {
-    // Quick scan to check if any connection has work to do
-    let has_work = connections.iter().any(|c| c.has_batch_work(now));
-
-    if !has_work {
-        return;
-    }
-
-    // Now do the actual flush for connections that need it
     for conn in connections.iter_mut() {
-        let conn_now = srtla_core::utils::now_ms();
-        if conn.has_batch_work(conn_now)
+        if conn.has_queued_packets()
             && let Some(io) = conn_io.get(&conn.conn_id)
         {
-            flush_connection(
-                conn,
-                &io.socket,
-                seq_tracker,
-                "periodic batch flush",
-                conn_now,
-            )
-            .await;
+            flush_connection(conn, &io.socket, seq_tracker, "periodic batch flush", now);
         }
     }
 }
@@ -914,7 +870,7 @@ mod tests {
         assert!(connections[0].has_queued_packets());
         assert!(connections[0].connected);
 
-        flush_all_batches(&mut connections, &conn_io, &mut seq_tracker).await;
+        flush_all_batches(&mut connections, &conn_io, &mut seq_tracker);
 
         assert_eq!(
             connections[0].in_flight_packets, 0,
@@ -947,12 +903,42 @@ mod tests {
         connections[0].queue_data_packet(&[0u8; 1316], Some(7), now);
         seq_tracker.insert(7, conn_id, now);
 
-        flush_all_batches(&mut connections, &conn_io, &mut seq_tracker).await;
+        flush_all_batches(&mut connections, &conn_io, &mut seq_tracker);
 
         assert_eq!(connections[0].in_flight_packets, 1);
         assert!(connections[0].connected);
         assert!(conn_io[&conn_id].socket.last_sent_ms().is_some());
         assert_eq!(seq_tracker.get(7, now), Some(conn_id));
+    }
+
+    /// A link whose socket takes only part of a batch. The rest must wait on it
+    /// without looking like free capacity, or selection would send it more.
+    #[tokio::test]
+    async fn a_full_send_buffer_lowers_the_score_and_loses_nothing() {
+        let mut conn = create_test_connection().await;
+        let idle_score = conn.get_score();
+        for seq in 0..20 {
+            conn.queue_data_packet(&[0u8; 100], Some(seq), 1_000);
+        }
+        let took = |n| move |_: &[&[u8]]| Ok::<_, std::io::Error>(n);
+
+        conn.flush_batch(1_000, took(4)).unwrap();
+        assert_eq!(conn.in_flight_packets, 4, "only what left the host");
+        assert_eq!(conn.unproven_sends, 20, "the link owes proof for all");
+        assert_eq!(conn.get_score(), idle_score / 21);
+
+        // The receiver misses them. A NAK does not free capacity either.
+        for seq in 0..20 {
+            conn.handle_nak(seq, true, 1_050);
+        }
+        assert_eq!(conn.get_score(), conn.window / 17);
+
+        // Another link delivers some of them before this one takes packets again.
+        assert!(conn.has_stall_load(16, 1_060), "queued packets are load");
+        conn.handle_srt_ack(9, 1_090, false);
+        assert_eq!(conn.take_batch(1_100).len(), 10);
+        assert_eq!(conn.in_flight_packets, 10);
+        assert!(conn.connected);
     }
 
     /// Whichever link carries a retransmit takes over the sequence in the
@@ -986,8 +972,7 @@ mod tests {
             &mut last_selected_idx,
             &mut seq_tracker,
             base,
-        )
-        .await;
+        );
         assert_eq!(seq_tracker.get(seq, base), Some(connections[0].conn_id));
 
         forward_via_connection(
@@ -999,8 +984,7 @@ mod tests {
             &mut last_selected_idx,
             &mut seq_tracker,
             base + 40,
-        )
-        .await;
+        );
         assert_eq!(
             seq_tracker.get(seq, base + 60),
             Some(connections[1].conn_id),
@@ -1011,7 +995,7 @@ mod tests {
             "the retransmit is only queued, not yet in link 1's packet log"
         );
 
-        flush_all_batches(&mut connections, &conn_io, &mut seq_tracker).await;
+        flush_all_batches(&mut connections, &conn_io, &mut seq_tracker);
         assert_eq!(
             connections[1].in_flight_packets, 1,
             "the flush registers the retransmit on link 1"
@@ -1049,8 +1033,7 @@ mod tests {
             &mut last_selected_idx,
             &mut seq_tracker,
             base,
-        )
-        .await;
+        );
         assert!(connections[1].has_queued_packets());
 
         let mut seq: u32 = 101;
@@ -1068,8 +1051,7 @@ mod tests {
                 &mut last_selected_idx,
                 &mut seq_tracker,
                 base + u64::from(seq - 100),
-            )
-            .await;
+            );
             seq += 1;
             if !connections[0].has_queued_packets() {
                 break;
@@ -1111,8 +1093,7 @@ mod tests {
                 &mut last_selected_idx,
                 &mut seq_tracker,
                 base + offset as u64,
-            )
-            .await;
+            );
         }
 
         for conn in &connections {
