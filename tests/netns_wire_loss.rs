@@ -59,8 +59,7 @@ const SENDER_MAX_KBPS: u32 = 16_000;
 
 const RUN_SECS: u64 = 45;
 
-/// `MIN_TARGET_BPS` in link_cc. A link pinned here has a BDP in-flight
-/// cap of about one packet and is effectively out of the bond.
+/// `MIN_TARGET_BPS` in link_cc.
 const CC_FLOOR_BPS: u64 = 100_000;
 
 /// The smallest steady-state share of the bond each link must carry. The

@@ -61,6 +61,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         silence_pulls: 0,
         data_packets_queued_total: 0,
         srtla_ack_entries_total: 0,
+        delivery: Default::default(),
         last_srtla_ack_ms: 0,
         srtla_ack_epoch: crate::connection::next_srtla_ack_epoch(),
         conn_timeout_ms: crate::config_snapshot::CONN_TIMEOUT_MS,
@@ -131,4 +132,14 @@ impl SrtlaConnection {
             Ok(()) => taken,
         }
     }
+}
+
+/// Give `conn` `packets` packets that nothing has been heard about, in place of
+/// what it had.
+pub fn fill_path(conn: &mut SrtlaConnection, packets: i32) {
+    conn.delivery.on_keepalive_echo(u64::MAX);
+    for seq in 0..packets {
+        conn.delivery.on_send(seq as u32, 0);
+    }
+    conn.in_flight_packets = packets;
 }

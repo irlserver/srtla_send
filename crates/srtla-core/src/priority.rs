@@ -164,9 +164,7 @@ pub fn select_best_quality_idx(
     let mut eligible = 0usize;
 
     for (i, conn) in conns.iter().enumerate() {
-        if !conn.is_eligible_for_priority_override(now_ms)
-            || crate::selection::enhanced::in_flight_cap_exceeded(conn)
-        {
+        if !conn.is_eligible_for_priority_override(now_ms) || conn.is_over_in_flight_cap() {
             continue;
         }
         let q = conn.quality_cache.multiplier;
@@ -445,23 +443,20 @@ mod tests {
 
     #[test]
     fn best_quality_idx_skips_links_over_their_in_flight_cap() {
-        use crate::selection::enhanced::in_flight_cap_exceeded;
-        use crate::test_helpers::create_test_connections;
+        use crate::test_helpers::{create_test_connections, fill_path};
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut conns = rt.block_on(create_test_connections(2));
         let now = crate::utils::now_ms();
 
         // Link 1 has the better multiplier, but it is over its in-flight cap,
-        // so enhanced selection has stopped refreshing it. Link 0 has no rate
-        // target yet and therefore no cap.
+        // so enhanced selection has stopped refreshing it.
         conns[0].quality_cache.multiplier = 0.6;
         conns[1].quality_cache.multiplier = 1.1;
-        conns[1].cc_target_bps = 1_000_000;
-        conns[1].in_flight_packets = 100;
+        fill_path(&mut conns[1], 100);
 
-        assert!(in_flight_cap_exceeded(&conns[1]));
-        assert!(!in_flight_cap_exceeded(&conns[0]));
+        assert!(conns[1].is_over_in_flight_cap());
+        assert!(!conns[0].is_over_in_flight_cap());
         assert_eq!(select_best_quality_idx(&conns, now), Some(0));
     }
 

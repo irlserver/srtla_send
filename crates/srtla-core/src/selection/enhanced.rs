@@ -10,17 +10,7 @@
 
 use tracing::debug;
 
-use super::link_cc::ASSUMED_SRT_PAYLOAD_BYTES;
 use crate::connection::SrtlaConnection;
-
-/// Headroom multiplier on the bandwidth-delay product for the per-link
-/// in-flight cap. The cap is `BDP * 1.5`: a link should be allowed
-/// roughly one BDP of packets in flight to keep its pipe full, plus 50%
-/// slack for bursts before we steer elsewhere. A fixed packet budget
-/// (the old `pps / 40` ≈ 25 ms) starves a high-RTT link that needs a
-/// deeper pipe and over-fills a low-RTT one; scaling by the link's own
-/// `rtt_min` makes the cap correct across fibre, cellular, and satellite.
-const IN_FLIGHT_CAP_BDP_MULT: f64 = 1.5;
 
 /// Switching hysteresis: require new connection to be meaningfully better.
 /// At 10%, this prevents noise-driven flip-flopping between connections with
@@ -28,12 +18,9 @@ const IN_FLIGHT_CAP_BDP_MULT: f64 = 1.5;
 /// degrades (e.g., higher in_flight due to congestion or packet loss).
 const SWITCH_THRESHOLD: f64 = 1.10; // New connection must be 10% better
 
-/// Floor on the per-link CC soft-cap multiplier. A link whose measured
-/// throughput has saturated its `cc_target_bps` gets its score scaled
-/// down to this fraction rather than zero — keeps a little keepalive
-/// traffic flowing so the CC controller can still observe RTT and
-/// loss for the recovery decision.
-const CC_SOFT_CAP_FLOOR: f64 = 0.10;
+/// Lowest score multiplier for a link that is filling up. Full links still have to
+/// be ranked against each other when no link has room.
+const FULL_LINK_MULTIPLIER: f64 = 0.10;
 
 /// Score multiplier applied to a quality-gated link (`weak` or
 /// `loss_degraded`) when at least one un-gated link is schedulable.
@@ -212,67 +199,12 @@ fn elect_sole_carrier(
     keep
 }
 
-/// In-flight cap (packets) as a bandwidth-delay product: the link's
-/// predicted sustainable rate times its own minimum RTT, with
-/// `IN_FLIGHT_CAP_BDP_MULT` headroom.
-///
-/// Returns `None` when there's no rate signal (`cc_target_bps == 0`,
-/// i.e. the CC controller hasn't published a target yet) — selection
-/// treats the cap as inactive in that case. `rtt_min_ms` is the link's
-/// windowed minimum RTT; a non-positive value falls back to 1 ms so the
-/// cap stays well-defined before the baseline is established.
-///
-/// `cap = max(1, cc_target_bps * rtt_min_s / 8 * 1.5 / packet_bytes)`.
-/// Floored at 1 so even a very slow link can keep one packet in flight;
-/// the cap bounds queueing delay, it does not gate the link entirely.
-#[inline]
-pub fn in_flight_cap_packets(cc_target_bps: u64, rtt_min_ms: f64) -> Option<i32> {
-    if cc_target_bps == 0 {
-        return None;
-    }
-    let rtt_ms = if rtt_min_ms.is_finite() && rtt_min_ms > 0.0 {
-        rtt_min_ms
-    } else {
-        1.0
-    };
-    let bdp_bytes = (cc_target_bps as f64) * (rtt_ms / 1000.0) / 8.0 * IN_FLIGHT_CAP_BDP_MULT;
-    let cap = (bdp_bytes / ASSUMED_SRT_PAYLOAD_BYTES as f64)
-        .floor()
-        .max(1.0);
-    Some(cap.min(i32::MAX as f64) as i32)
-}
-
-/// Whether the link is currently exceeding its in-flight cap. Used by
-/// the admission gate alongside `weak` and `loss_degraded`. A capped
-/// link is excluded from candidate ranking when at least one
-/// non-capped, non-weak, non-loss-degraded link is schedulable.
-#[inline(always)]
-pub fn in_flight_cap_exceeded(c: &SrtlaConnection) -> bool {
-    in_flight_cap_packets(c.cc_target_bps, c.telemetry(0).rtt_min_ms)
-        .map(|cap| c.load_packets() > cap)
-        .unwrap_or(false)
-}
-
-/// Compute the CC soft-cap multiplier for a connection. Reads
-/// `cc_target_bps` (set by `LinkCcController::tick_all`) and the
-/// connection's measured bitrate; returns a value in `[CC_SOFT_CAP_FLOOR, 1.0]`
-/// that the caller folds into the link's score.
-///
-/// Returns `1.0` (no cap) when:
-/// - the CC controller hasn't published a target yet (`cc_target_bps == 0`),
-/// - or measured throughput on this link is zero (idle link, plenty of headroom).
-fn cc_soft_cap_multiplier(conn: &SrtlaConnection) -> f64 {
-    let cap = conn.cc_target_bps;
-    if cap == 0 {
-        return 1.0;
-    }
-    let measured = conn.telemetry(0).bitrate_bps;
-    if measured <= 0.0 {
-        return 1.0;
-    }
-    let cap_f = cap as f64;
-    let headroom = (cap_f - measured).max(0.0);
-    (headroom / cap_f).clamp(CC_SOFT_CAP_FLOOR, 1.0)
+/// The score multiplier for the room a link has left: 1 when it is empty, falling
+/// to [`FULL_LINK_MULTIPLIER`] at its in-flight cap, so traffic moves on before a
+/// queue builds.
+fn room_multiplier(conn: &SrtlaConnection) -> f64 {
+    let fill = f64::from(conn.packets_on_path()) / f64::from(conn.in_flight_cap());
+    (1.0 - fill).max(FULL_LINK_MULTIPLIER)
 }
 
 /// Select best connection using enhanced algorithm with quality awareness
@@ -309,9 +241,9 @@ pub fn select_connection(
     // they fall below the entering throughput-share threshold. The loss gate
     // uses `loss_degraded` — the 4s-sustained, hysteretic loss latch — rather
     // than the raw per-window `cc_backing_off`, so a single noisy loss window
-    // doesn't demote routing weight. The in-flight cap gates a link whose
-    // in-flight packets already exceed its bandwidth-delay product (plus
-    // headroom), so the scheduler doesn't pile more on while the link drains.
+    // doesn't demote routing weight. The in-flight cap gates a link that has
+    // more on its path than it delivers in a round trip (plus headroom), so the
+    // scheduler doesn't pile more on while the link drains.
     // Sole-carrier election keys on the quality gates alone, excluding the
     // transient in-flight cap.
     let mut any_unconstrained = false;
@@ -324,7 +256,7 @@ pub fn select_connection(
             && !c.stall_gated
         {
             any_quality_ok = true;
-            if !any_unconstrained && !in_flight_cap_exceeded(c) {
+            if !any_unconstrained && !c.is_over_in_flight_cap() {
                 any_unconstrained = true;
                 break;
             }
@@ -335,22 +267,29 @@ pub fn select_connection(
     // Decide who is held out of the payload rotation entirely, as opposed to
     // merely demoted, and score the remaining candidates in the same pass.
     //
-    // Two cases are held out completely, both about latency rather than capacity:
-    //  - A *late* link (delay-weak, or loss-degraded) while a healthy link can
-    //    carry.
-    //  - Anyone who lost the sole-carrier election.
+    // A link is second choice when it is *late* (delay-weak, or loss-degraded) next
+    // to a healthy link, or when it lost the sole-carrier election. It gets no
+    // payload while a first choice has room, because every unique sequence number
+    // on it is a hole the receiver waits for. When the first choices are full it
+    // takes the overflow, but only up to its own cap: what it can deliver may still
+    // arrive in time, and more than that cannot.
     //
     // A link that is weak only for *share* reasons keeps its crushed-score
     // trickle so it can earn back the throughput share that clears the verdict.
+    let first_choice_has_room =
+        sole_carrier.map_or(any_unconstrained, |i| !conns[i].is_over_in_flight_cap());
     let mut best_idx: Option<usize> = None;
     let mut best_score: f64 = -1.0;
     let mut current_score: Option<f64> = None;
 
     for (i, c) in conns.iter_mut().enumerate() {
         let schedulable = !c.is_timed_out(current_time_ms) && c.is_schedulable() && !c.stall_gated;
-        let late = c.is_late_for_exclusion();
-        let excluded = schedulable
-            && ((any_unconstrained && late) || (sole_carrier.is_some() && Some(i) != sole_carrier));
+        let second_choice = match sole_carrier {
+            Some(carrier) => i != carrier,
+            None => any_quality_ok && c.is_late_for_exclusion(),
+        };
+        let excluded =
+            schedulable && second_choice && (first_choice_has_room || c.is_over_in_flight_cap());
         c.set_quality_excluded(excluded, current_time_ms, HELD_OUT_REJOIN_RAMP_MS);
 
         if !schedulable || excluded {
@@ -359,7 +298,7 @@ pub fn select_connection(
         // Hard-skip only the in-flight cap: it bounds queueing delay and
         // is transient (self-clears as the link drains), so piling more
         // on is counterproductive.
-        if any_unconstrained && in_flight_cap_exceeded(c) {
+        if any_unconstrained && c.is_over_in_flight_cap() {
             continue;
         }
         // Whatever weak links are left here are weak for share reasons only
@@ -372,16 +311,16 @@ pub fn select_connection(
             1.0
         };
         let base = c.effective_base_score(current_time_ms);
-        let cap_mult = cc_soft_cap_multiplier(c);
+        let room_mult = room_multiplier(c);
         let score = if !enable_quality {
-            base * cap_mult * gate_mult
+            base * room_mult * gate_mult
         } else {
             // Use cached quality multiplier (recalculates every 50ms)
             let quality_mult = c.cached_quality_multiplier(
                 current_time_ms,
                 crate::selection::calculate_quality_multiplier,
             );
-            let final_score = base * quality_mult * cap_mult * gate_mult;
+            let final_score = base * quality_mult * room_mult * gate_mult;
 
             // Only enter the #[cold] #[inline(never)] logger when quality is
             // actually below 1.0 and debug logging is enabled.
@@ -483,8 +422,8 @@ fn log_quality_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connection::SrtlaConnection;
-    use crate::test_helpers::create_test_connections;
+    use crate::connection::{IN_FLIGHT_CAP_MIN_PACKETS, SrtlaConnection};
+    use crate::test_helpers::{create_test_connections, fill_path};
 
     fn one_conn() -> SrtlaConnection {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -738,28 +677,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn late_link_while_the_healthy_link_is_over_its_cap() {
+    /// A late link takes the overflow of a full healthy link up to its own cap,
+    /// and nothing beyond it.
+    fn assert_overflow_stops_at_the_cap(make_late: impl Fn(&mut SrtlaConnection)) {
         let mut conns = two_conns();
         let now = crate::utils::now_ms();
-        conns[0].weak = true;
-        conns[0].weak_for_delay = true;
-        conns[1].cc_target_bps = 1_000_000;
-        conns[1].in_flight_packets = 40;
-        assert!(
-            in_flight_cap_exceeded(&conns[1]),
-            "setup must put the healthy link over its in-flight cap"
-        );
+        make_late(&mut conns[0]);
+        fill_path(&mut conns[1], IN_FLIGHT_CAP_MIN_PACKETS + 1);
+        assert!(conns[1].is_over_in_flight_cap());
 
-        // Documents current behavior for plan 014. With the only healthy link
-        // over its BDP cap, the late link is neither excluded nor penalized and
-        // wins on raw score. Whether that is the intended full-pool fallback is
-        // undecided.
         assert_eq!(select_connection(&mut conns, None, now, true), Some(0));
-        assert!(
-            !conns[0].is_quality_excluded(),
-            "today the late link is only held out while some link is also under its cap"
-        );
+        assert!(!conns[0].is_quality_excluded());
+
+        fill_path(&mut conns[0], IN_FLIGHT_CAP_MIN_PACKETS + 1);
+        fill_path(&mut conns[1], 200);
+        assert_eq!(select_connection(&mut conns, None, now, true), Some(1));
+        assert!(conns[0].is_quality_excluded());
+    }
+
+    #[test]
+    fn late_link_while_the_healthy_link_is_over_its_cap() {
+        assert_overflow_stops_at_the_cap(|c| {
+            c.weak = true;
+            c.weak_for_delay = true;
+        });
+    }
+
+    #[test]
+    fn loss_degraded_link_while_the_healthy_link_is_over_its_cap() {
+        assert_overflow_stops_at_the_cap(|c| c.loss_degraded = true);
+    }
+
+    #[test]
+    fn a_full_sole_carrier_overflows_onto_the_held_out_link() {
+        let mut conns = two_conns();
+        failing(&mut conns[0], 100.0);
+        failing(&mut conns[1], 900.0);
+        let now = crate::utils::now_ms();
+        assert_eq!(select_connection(&mut conns, None, now, true), Some(0));
+        assert!(conns[1].is_quality_excluded());
+
+        // Holding link 1 out completely would keep the queue on link 0 alive that
+        // made link 0 fail in the first place.
+        fill_path(&mut conns[0], IN_FLIGHT_CAP_MIN_PACKETS + 1);
+        assert_eq!(select_connection(&mut conns, None, now, true), Some(1));
+        fill_path(&mut conns[1], IN_FLIGHT_CAP_MIN_PACKETS + 1);
+        assert_eq!(select_connection(&mut conns, None, now, true), Some(0));
     }
 
     #[test]
@@ -790,29 +753,6 @@ mod tests {
     }
 
     #[test]
-    fn loss_degraded_link_while_the_healthy_link_is_over_its_cap() {
-        let mut conns = two_conns();
-        let now = crate::utils::now_ms();
-        conns[0].loss_degraded = true;
-        conns[1].cc_target_bps = 1_000_000;
-        conns[1].in_flight_packets = 40;
-        assert!(
-            in_flight_cap_exceeded(&conns[1]),
-            "setup must put the healthy link over its in-flight cap"
-        );
-
-        // Documents current behavior for plan 014. With the only healthy link
-        // over its BDP cap, the late link is neither excluded nor penalized and
-        // wins on raw score. Whether that is the intended full-pool fallback is
-        // undecided.
-        assert_eq!(select_connection(&mut conns, None, now, true), Some(0));
-        assert!(
-            !conns[0].is_quality_excluded(),
-            "today the late link is only held out while some link is also under its cap"
-        );
-    }
-
-    #[test]
     fn nothing_is_held_out_when_no_healthy_link_can_carry() {
         // Both links late: the exclusion must not fire on every link at once.
         // One is elected to carry and the other is held out, but a link is
@@ -830,81 +770,44 @@ mod tests {
         assert!(conns[picked].is_sole_carrier());
     }
 
-    #[test]
-    fn cap_no_signal_returns_unity() {
-        let c = one_conn();
-        // cc_target_bps default 0 → no cap.
-        assert!((cc_soft_cap_multiplier(&c) - 1.0).abs() < f64::EPSILON);
+    /// Report `pps` as delivered on `c` over a round trip of `rtt_ms`.
+    fn delivering(c: &mut SrtlaConnection, pps: usize, rtt_ms: u64) {
+        c.rtt.update_estimate(rtt_ms, 1_000);
+        for i in 0..=10 {
+            c.note_srtla_ack_arrival(&vec![0; pps / 10], 1_000 + i * 100);
+        }
     }
 
     #[test]
-    fn cap_idle_link_returns_unity() {
+    fn the_in_flight_cap_follows_rate_and_round_trip() {
         let mut c = one_conn();
-        c.cc_target_bps = 1_000_000;
-        c.bitrate.current_bitrate_bps = 0.0;
-        // Plenty of headroom on an idle link.
-        assert!((cc_soft_cap_multiplier(&c) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(c.in_flight_cap(), IN_FLIGHT_CAP_MIN_PACKETS);
+        delivering(&mut c, 1_000, 50);
+        assert_eq!(c.in_flight_cap(), 75);
+        let mut far = one_conn();
+        delivering(&mut far, 1_000, 200);
+        assert_eq!(far.in_flight_cap(), 300);
+        // Batching and the ACK period keep packets in flight longer than 1 ms.
+        let mut near = one_conn();
+        delivering(&mut near, 1_000, 1);
+        assert_eq!(near.in_flight_cap(), 37);
     }
 
     #[test]
-    fn cap_at_target_falls_to_floor() {
+    fn bytes_put_on_a_slow_link_do_not_raise_its_cap() {
         let mut c = one_conn();
-        c.cc_target_bps = 1_000_000;
-        c.bitrate.current_bitrate_bps = 1_000_000.0;
-        // Saturated → floor multiplier (10%).
-        let m = cc_soft_cap_multiplier(&c);
-        assert!((m - CC_SOFT_CAP_FLOOR).abs() < f64::EPSILON, "got {m}");
+        delivering(&mut c, 10, 600);
+        c.bitrate.current_bitrate_bps = 20_000_000.0;
+        assert_eq!(c.in_flight_cap(), IN_FLIGHT_CAP_MIN_PACKETS);
     }
 
     #[test]
-    fn in_flight_cap_no_signal() {
-        // cc_target_bps == 0 → cap inactive regardless of in_flight.
-        assert_eq!(in_flight_cap_packets(0, 50.0), None);
+    fn a_filling_link_loses_score_down_to_the_floor() {
         let mut c = one_conn();
-        c.cc_target_bps = 0;
-        c.in_flight_packets = 10_000;
-        assert!(!in_flight_cap_exceeded(&c));
-    }
-
-    #[test]
-    fn in_flight_cap_floors_at_one() {
-        // 100 kbps over a 20 ms RTT: BDP = 1e5 * 0.02 / 8 = 250 bytes,
-        // x1.5 = 375 bytes < one packet, so the cap floors at 1.
-        let cap = in_flight_cap_packets(100_000, 20.0).unwrap();
-        assert_eq!(cap, 1);
-    }
-
-    #[test]
-    fn in_flight_cap_scales_with_bdp() {
-        // 10 Mbps over 50 ms: BDP = 1e7 * 0.05 / 8 = 62_500 bytes, x1.5
-        // = 93_750, / 1316 ≈ 71 packets.
-        let cap = in_flight_cap_packets(10_000_000, 50.0).unwrap();
-        assert!((68..=74).contains(&cap), "got {cap}");
-        // Same rate at 4x the RTT gives ~4x the cap (path-relative).
-        let cap_high_rtt = in_flight_cap_packets(10_000_000, 200.0).unwrap();
-        assert!(cap_high_rtt > cap * 3, "got {cap_high_rtt} vs {cap}");
-    }
-
-    #[test]
-    fn in_flight_cap_engaged_when_exceeded() {
-        let mut c = one_conn();
-        c.cc_target_bps = 10_000_000;
-        let cap = in_flight_cap_packets(c.cc_target_bps, c.get_rtt_min_ms()).unwrap();
-        c.in_flight_packets = cap;
-        assert!(
-            !in_flight_cap_exceeded(&c),
-            "at cap is allowed, only above triggers"
-        );
-        c.in_flight_packets = cap + 1;
-        assert!(in_flight_cap_exceeded(&c));
-    }
-
-    #[test]
-    fn cap_half_target_returns_half() {
-        let mut c = one_conn();
-        c.cc_target_bps = 1_000_000;
-        c.bitrate.current_bitrate_bps = 500_000.0;
-        let m = cc_soft_cap_multiplier(&c);
-        assert!((m - 0.5).abs() < 0.01, "got {m}");
+        assert_eq!(room_multiplier(&c), 1.0);
+        fill_path(&mut c, IN_FLIGHT_CAP_MIN_PACKETS / 2);
+        assert!((room_multiplier(&c) - 0.5).abs() < 0.01);
+        fill_path(&mut c, 1_000);
+        assert_eq!(room_multiplier(&c), FULL_LINK_MULTIPLIER);
     }
 }

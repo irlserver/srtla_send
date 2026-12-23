@@ -25,7 +25,6 @@ use serde::Serialize;
 use srtla_core::connection::SrtlaConnection;
 use srtla_core::selection::calculate_quality_multiplier;
 use srtla_core::selection::classifier::{ClassificationResult, WeakReason};
-use srtla_core::selection::enhanced::in_flight_cap_packets;
 use srtla_core::selection::link_cc::{CcState, LinkCcSnapshot};
 use srtla_core::utils::now_ms;
 
@@ -108,9 +107,7 @@ pub struct LinkStats {
     // are reported for telemetry and drive the CC controller's own
     // bitrate backoff; the routing-admission gate uses the sustained
     // `loss_degraded` latch, not the raw per-window backoff. `cc_target_bps`
-    // scales the score multiplicatively via `enhanced::cc_soft_cap_multiplier`
-    // so the scheduler steers traffic away from a link before it hits its
-    // CC-predicted ceiling.
+    // is telemetry only; selection bounds a link by its in-flight cap.
     /// Current state: `bootstrap` / `climbing` / `holding` /
     /// `backing_off` / `drain`.
     pub cc_state: String,
@@ -159,7 +156,6 @@ pub struct LinkStats {
     /// Cumulative stall-latch engagements since the link was created.
     pub stall_gate_events: u64,
     /// Normalised operator link weight from the IPs file (1 = unweighted).
-    /// Applies in classic mode only.
     pub weight: u8,
     /// Cumulative fast silence-pull engagements (a loaded link heard nothing
     /// for ~2 RTTs and was transiently skipped). Ticks on routine cellular
@@ -179,19 +175,15 @@ pub struct LinkStats {
     /// links. Use the `sole_carrier` flag to see whether it engaged at all.
     pub sole_carrier_elections: u64,
 
-    // --- In-flight cap soft admission gate ---
+    // --- In-flight cap ---
     //
-    // Derived from `cc_target_bps`: cap = (pps / 40) packets ≈ 25 ms of
-    // sustainable in-flight. When `in_flight > in_flight_cap_packets`
-    // the link is excluded from Enhanced selection while at least one
-    // un-gated alternative is schedulable, bounding per-link queueing
-    // delay before the CC controller has to back off on loss.
-    /// In-flight cap in packets. `0` means "no signal" — the per-link
-    /// CC hasn't published a `cc_target_bps` yet, so the cap is
-    /// inactive.
+    // `SrtlaConnection::in_flight_cap`: 1.5 round trips of what the link's
+    // own SRTLA ACKs say it delivers. A link over it is skipped while another
+    // link has room, which bounds the queue one link can build.
+    /// In-flight cap in packets. Never below the floor every link gets.
     pub in_flight_cap_packets: u32,
-    /// Whether the cap was active this tick (i.e. `in_flight` exceeded
-    /// `in_flight_cap_packets`). When true and at least one other link
+    /// Whether the cap was active this tick (i.e. the packets on this link's
+    /// path exceeded `in_flight_cap_packets`). When true and at least one other link
     /// is un-gated, this link is being skipped by Enhanced selection.
     pub in_flight_cap_active: bool,
 
@@ -377,9 +369,6 @@ impl SharedStats {
             };
 
             let t = conn.telemetry(current_time_ms);
-            let cap = in_flight_cap_packets(cc_target_bps, t.rtt_min_ms);
-            let in_flight_cap_pkts = cap.unwrap_or(0).max(0) as u32;
-            let in_flight_cap_active = cap.map(|c| conn.in_flight_packets > c).unwrap_or(false);
 
             let link = LinkStats {
                 ip: conn.local_ip,
@@ -416,8 +405,8 @@ impl SharedStats {
                 sole_carrier: t.sole_carrier,
                 sole_carrier_excluded: t.sole_carrier_excluded,
                 sole_carrier_elections: t.sole_carrier_elections,
-                in_flight_cap_packets: in_flight_cap_pkts,
-                in_flight_cap_active,
+                in_flight_cap_packets: conn.in_flight_cap() as u32,
+                in_flight_cap_active: conn.is_over_in_flight_cap(),
                 data_packets_queued_total: t.data_packets_queued_total,
                 srtla_ack_entries_total: t.srtla_ack_entries_total,
                 last_srtla_ack_age_ms: t.last_srtla_ack_age_ms,

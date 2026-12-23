@@ -14,7 +14,7 @@ mod tests {
 
     use crate::config::{ConfigSnapshot, DynamicConfig};
     use crate::sender::*;
-    use crate::test_helpers::{create_test_conn_io_map, create_test_connections};
+    use crate::test_helpers::{create_test_conn_io_map, create_test_connections, fill_path};
 
     #[test]
     fn test_select_connection_idx_classic() {
@@ -97,13 +97,12 @@ mod tests {
         let current_time = now_ms();
 
         // Connection 1 would have the best base score (lowest in_flight)
-        // but is over its BDP in-flight cap: cc_target_bps = 200 kbps at
-        // the test RTT (~200 ms) gives a cap of ~5 packets, and
-        // in_flight = 6 exceeds it. Connection 0 is unconstrained, so the
-        // capped link must be skipped even though its score is higher.
+        // but is over its in-flight cap, because its own feedback shows
+        // nothing of what it was sent as arrived. Connection 0 has room, so
+        // the capped link must be skipped even though its score is higher.
         connections[0].in_flight_packets = 12;
+        fill_path(&mut connections[1], 100);
         connections[1].in_flight_packets = 6;
-        connections[1].cc_target_bps = 200_000;
         connections[2].in_flight_packets = 20;
 
         let config = ConfigSnapshot {
@@ -125,11 +124,10 @@ mod tests {
         let mut connections = rt.block_on(create_test_connections(3));
         let current_time = now_ms();
 
-        // Every link is over its BDP in-flight cap (cc_target = 200 kbps
-        // at ~200 ms RTT → cap ~5 packets). Fallback rule: pick the best
+        // Every link is over its in-flight cap. Fallback rule: pick the best
         // base score rather than drop the packet.
         for c in connections.iter_mut() {
-            c.cc_target_bps = 200_000;
+            fill_path(c, 100);
             c.in_flight_packets = 10;
         }
         connections[1].in_flight_packets = 6; // best score among the capped, still > cap

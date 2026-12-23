@@ -12,7 +12,7 @@ use srtla_core::connection::SrtlaConnection;
 // clock seam (advance_test_clock) live in srtla-core's test-internals surface,
 // re-exported here so `crate::test_helpers::*` keeps resolving for shell tests.
 pub use srtla_core::test_helpers::{
-    advance_test_clock, create_test_connection, create_test_connections,
+    advance_test_clock, create_test_connection, create_test_connections, fill_path,
 };
 
 use crate::net::{BatchUdpSocket, SourceIpBinder};

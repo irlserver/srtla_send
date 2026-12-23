@@ -18,7 +18,7 @@ mod tests {
     use crate::config::{ConfigSnapshot, STALL_ACK_STALE_MS, STALL_MIN_IN_FLIGHT_PACKETS};
     use crate::sender::apply_link_weights;
     use crate::stats::SharedStats;
-    use crate::test_helpers::create_test_connections;
+    use crate::test_helpers::{create_test_connections, fill_path};
 
     fn classic() -> ConfigSnapshot {
         ConfigSnapshot {
@@ -182,10 +182,11 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_mode_ignores_weights() {
+    fn enhanced_mode_prefers_the_weighted_link_until_it_is_full() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut conns = rt.block_on(create_test_connections(2));
         conns[0].link_weight = 10;
+        conns[0].window = 40_000;
         conns[0].in_flight_packets = 5;
         conns[1].in_flight_packets = 0;
         let config = ConfigSnapshot {
@@ -194,7 +195,12 @@ mod tests {
             ..ConfigSnapshot::default()
         };
         let selected = select_connection_idx(&mut conns, None, now_ms(), &config);
-        assert_eq!(selected, Some(1));
+        assert_eq!(selected, Some(0));
+
+        let full = conns[0].in_flight_cap() + 1;
+        fill_path(&mut conns[0], full);
+        let selected = select_connection_idx(&mut conns, None, now_ms(), &config);
+        assert_eq!(selected, Some(1), "a weight must not queue on a full link");
     }
 
     #[test]
