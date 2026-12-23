@@ -43,13 +43,14 @@
 //! - The **delivered floor** bounds the *depth*: never cap a link below
 //!   the rate it is visibly sustaining. This is the load-bearing one,
 //!   and the reason is easy to get backwards. `target_bps` **does not
-//!   pace**, and the scheduler does not read it. So a cut does not reduce what this link sends, and
-//!   measured throughput does *not* follow the cap down. A cap under
-//!   proven delivery is not a conservative estimate, it is a wrong one,
-//!   and nothing about it self-corrects — so the decrease compounds
-//!   until it hits `MIN_TARGET_BPS`. Under genuine congestion the target
-//!   still converges, because an overloaded link delivers what its bottleneck
-//!   lets through, and that is where the floor sits.
+//!   pace**, and the scheduler does not read it. So a cut does not reduce
+//!   what this link sends, and measured throughput does *not* follow the
+//!   cap down. A cap under proven delivery is not a conservative
+//!   estimate, it is a wrong one, and nothing about it self-corrects — so
+//!   the decrease compounds until it hits `MIN_TARGET_BPS`. The throughput here is what the
+//!   link is *given*, so under genuine congestion the target stops at the
+//!   rate the scheduler still sends, which can be above what the bottleneck
+//!   lets through.
 //!
 //! - `BACKOFF_EFFICACY_TICKS` bounds the *duration*: if a ~39% cut has
 //!   not moved the loss, stop attributing it to ourselves
@@ -728,9 +729,9 @@ impl LinkCongestionState {
                 // since it never becomes self-correcting, the decrease
                 // compounds until it hits MIN_TARGET_BPS.
                 //
-                // It still converges under real congestion: an overloaded
-                // link delivers what its bottleneck lets through, and that
-                // is where the floor sits.
+                // The throughput is what the link is given, not what arrives.
+                // Under real congestion the target therefore stops at the rate
+                // the scheduler still sends, which can be above the bottleneck.
                 //
                 // Clamped to `prev` so a backoff can never raise the cap
                 // when the link is already delivering above it.

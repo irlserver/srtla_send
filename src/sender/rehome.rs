@@ -321,11 +321,6 @@ fn rehome_bond(
                     conn.label
                 );
                 recover_connection(conn, seq_tracker);
-                // The old receiver may still answer this socket, and that would pull
-                // the bond back.
-                if let Some(reader) = reader_handles.remove(&conn.conn_id) {
-                    reader.handle.abort();
-                }
             }
         }
     }
@@ -675,10 +670,10 @@ mod tests {
         }
     }
 
-    /// The old receiver may still answer the old socket, and that would pull the
-    /// bond back.
+    /// It keeps its old socket and registers on that. Asking the old receiver would
+    /// pull the bond back.
     #[tokio::test]
-    async fn an_uplink_without_a_new_socket_neither_asks_nor_hears_the_old_receiver() {
+    async fn an_uplink_without_a_new_socket_asks_the_new_receiver() {
         let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let new = receiver.local_addr().unwrap();
         struct Fails;
@@ -688,12 +683,7 @@ mod tests {
             }
         }
         let mut bond = Bond::new(addr(1)).await;
-        let (packet_tx, _packet_rx) = create_uplink_channel();
         let ids = [bond.connections[0].conn_id, bond.connections[1].conn_id];
-        for conn in &bond.connections {
-            let socket = bond.conn_io[&conn.conn_id].socket.clone();
-            restart_reader_for(conn, socket, &mut bond.reader_handles, &packet_tx);
-        }
         bond.conn_io.get_mut(&ids[0]).unwrap().binder = Arc::new(Fails);
 
         let resolver = StubResolver::new(vec![Some(vec![new])]);
@@ -701,7 +691,6 @@ mod tests {
         assert!(run_try_rehome(&mut bond, &mut gate, now_ms()).await);
         for (id, moved) in [(ids[0], false), (ids[1], true)] {
             assert_eq!(bond.reg.is_awaiting_reg3(id), moved);
-            assert_eq!(bond.reader_handles.contains_key(&id), moved);
         }
         assert_eq!(bond.remotes(), vec![new]);
 
