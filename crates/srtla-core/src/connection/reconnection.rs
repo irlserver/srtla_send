@@ -55,7 +55,7 @@ pub struct ReconnectionState {
     pub startup_grace_deadline_ms: u64,
     /// Last registration re-sent without a socket rebuild (see `PROBE_DELAY_MS`
     /// and `REFRESH_SILENCE_MS`).
-    pub last_probe_ms: u64,
+    pub(crate) last_probe_ms: u64,
 }
 
 fn elapsed_reaches(now: u64, since: u64, delay_ms: u64) -> bool {
@@ -128,29 +128,32 @@ impl ReconnectionState {
     }
 
     /// Whether a timed-out, previously established link that is between slow
-    /// socket rebuilds should re-send its registration on the existing socket now.
-    pub fn should_probe(&self, now: u64) -> bool {
+    /// socket rebuilds should re-send its registration on the existing socket
+    /// now. `true` starts the wait for the next one.
+    pub fn begin_probe(&mut self, now: u64) -> bool {
         self.connection_established_ms != 0
             && self.reconnect_failure_count >= FAST_RETRY_ATTEMPTS
-            && elapsed_reaches(
-                now,
-                self.last_reconnect_attempt_ms.max(self.last_probe_ms),
-                PROBE_DELAY_MS,
-            )
+            && self.begin_resend(now, self.last_reconnect_attempt_ms)
     }
 
     /// Whether a registered link that last heard from the receiver at
     /// `last_received_ms` should re-send its registration on the existing socket
-    /// now. The caller checks that the link is registered and not timed out.
-    pub fn should_refresh(&self, now: u64, last_received_ms: u64, srtt_ms: f64) -> bool {
+    /// now. `true` starts the wait for the next one. The caller checks that the
+    /// link is registered and not timed out.
+    pub fn begin_refresh(&mut self, now: u64, last_received_ms: u64, srtt_ms: f64) -> bool {
         let echo_wait_ms = (srtt_ms.max(0.0) as u64).saturating_mul(REFRESH_SILENCE_RTT_MULT);
         let silence_ms = REFRESH_SILENCE_MS.max(IDLE_TIME * 1000 + echo_wait_ms);
-        now.saturating_sub(last_received_ms) >= silence_ms
-            && elapsed_reaches(now, self.last_probe_ms, PROBE_DELAY_MS)
+        now.saturating_sub(last_received_ms) >= silence_ms && self.begin_resend(now, 0)
     }
 
-    pub fn record_probe(&mut self, now: u64) {
-        self.last_probe_ms = now;
+    /// Claim this tick for a registration re-send without a rebuild, unless the
+    /// last one, or `also_since`, is less than `PROBE_DELAY_MS` ago.
+    fn begin_resend(&mut self, now: u64, also_since: u64) -> bool {
+        let due = elapsed_reaches(now, self.last_probe_ms.max(also_since), PROBE_DELAY_MS);
+        if due {
+            self.last_probe_ms = now;
+        }
+        due
     }
 
     pub fn record_attempt(&mut self, label: &str, now: u64) {
@@ -287,7 +290,7 @@ mod probe_tests {
         let mut t = 10_000;
         for _ in 0..FAST_RETRY_ATTEMPTS {
             assert!(r.should_attempt_reconnect(t));
-            assert!(!r.should_probe(t), "no probes during the fast rebuilds");
+            assert!(!r.begin_probe(t), "no probes during the fast rebuilds");
             r.record_attempt("l", t);
             t += FAST_RETRY_DELAY_MS;
         }
@@ -296,9 +299,8 @@ mod probe_tests {
         let mut probes = 0;
         for now in (rebuilt_at + 1000..rebuilt_at + SLOW_RETRY_DELAY_MS).step_by(1000) {
             assert!(!r.should_attempt_reconnect(now));
-            assert!(r.should_probe(now), "probe due at +{} ms", now - rebuilt_at);
-            r.record_probe(now);
-            assert!(!r.should_probe(now + 100), "at most one probe per second");
+            assert!(r.begin_probe(now), "probe due at +{} ms", now - rebuilt_at);
+            assert!(!r.begin_probe(now + 100), "at most one probe per second");
             probes += 1;
         }
         assert_eq!(probes, 4);
@@ -309,11 +311,10 @@ mod probe_tests {
     fn refreshes_a_silent_link_every_second_and_before_srt_gives_up() {
         let mut r = ReconnectionState::default();
         let heard = 100_000;
-        assert!(!r.should_refresh(heard + 1_499, heard, 50.0));
+        assert!(!r.begin_refresh(heard + 1_499, heard, 50.0));
         let mut refreshes = Vec::new();
         for now in (heard + 700..heard + 5_000).step_by(1000) {
-            if r.should_refresh(now, heard, 50.0) {
-                r.record_probe(now);
+            if r.begin_refresh(now, heard, 50.0) {
                 refreshes.push(now - heard);
             }
         }
@@ -322,17 +323,17 @@ mod probe_tests {
 
     #[test]
     fn a_slow_link_gets_time_for_its_keepalive_echo() {
-        let r = ReconnectionState::default();
-        assert!(!r.should_refresh(102_500, 100_000, 800.0));
-        assert!(r.should_refresh(102_600, 100_000, 800.0));
+        let mut r = ReconnectionState::default();
+        assert!(!r.begin_refresh(102_500, 100_000, 800.0));
+        assert!(r.begin_refresh(102_600, 100_000, 800.0));
     }
 
     #[test]
     fn no_probe_before_the_link_was_ever_established() {
-        let r = ReconnectionState {
+        let mut r = ReconnectionState {
             reconnect_failure_count: FAST_RETRY_ATTEMPTS,
             ..Default::default()
         };
-        assert!(!r.should_probe(100_000));
+        assert!(!r.begin_probe(100_000));
     }
 }

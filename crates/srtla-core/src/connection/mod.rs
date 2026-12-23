@@ -918,34 +918,26 @@ impl SrtlaConnection {
     }
 
     /// Between slow socket rebuilds: whether to re-send the registration on the
-    /// existing socket on this tick (and record it). See `ReconnectionState::should_probe`.
+    /// existing socket on this tick (and record it). See `ReconnectionState::begin_probe`.
     pub fn try_begin_probe(&mut self, now_ms: u64) -> bool {
-        if !self.reconnection.should_probe(now_ms) {
-            return false;
-        }
-        self.reconnection.record_probe(now_ms);
-        true
+        self.reconnection.begin_probe(now_ms)
     }
 
     /// Whether this registered link has been silent long enough to re-send its
     /// registration on the existing socket on this tick (and record it). The
     /// receiver may know the link under an address that a NAT has since changed,
     /// and only a REG2 teaches it the new one. See
-    /// [`ReconnectionState::should_refresh`].
+    /// [`ReconnectionState::begin_refresh`].
     pub fn try_begin_refresh(&mut self, now_ms: u64) -> bool {
         let Some(last_received) = self.last_received else {
             return false;
         };
-        if !self.connected
-            || self.is_timed_out(now_ms)
-            || !self
-                .reconnection
-                .should_refresh(now_ms, last_received, self.get_smooth_rtt_ms())
-        {
+        if !self.connected || self.is_timed_out(now_ms) {
             return false;
         }
-        self.reconnection.record_probe(now_ms);
-        true
+        let srtt_ms = self.get_smooth_rtt_ms();
+        self.reconnection
+            .begin_refresh(now_ms, last_received, srtt_ms)
     }
 
     /// Reset the initial-registration startup grace window from `now_ms`.
