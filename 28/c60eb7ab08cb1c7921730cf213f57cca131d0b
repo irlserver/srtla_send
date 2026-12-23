@@ -1,0 +1,53 @@
+AGENTS.md
+  s_b105710cb51026::t_1b343a8294195c 343-344
+README.md
+  s_b105710cb51026::t_2788d513b955d6 148
+src/main.rs
+  s_b105710cb51026::t_2952679848ef62 163,188-199,329,338
+src/net/apple.rs
+  s_b105710cb51026::t_c218496ea8c0e1 84-87
+src/net/mod.rs
+  s_b105710cb51026::t_30f01447082981 26
+src/net/socket.rs
+  s_b105710cb51026::t_63b2d7942dbc45 151
+src/sender/connections.rs
+  s_b105710cb51026::t_20e0105b61c4d1 15-16,45-72,74,84,87-94,96-102,104,106-124,126-127,129-132,141-145,147,150-152,179,228,535-543,554,556,633-649,791,818,849
+src/sender/mod.rs
+  s_b105710cb51026::t_14b1ba3517a7dd 24,67-68,129,151,196-200,282,304,316,396,427-429,434-436,444-450,452-460,462-464,480-481,500
+src/sender/packet_handler.rs
+  s_b105710cb51026::t_16a491ba57eb13 9,18,162,170,180,184,193,195,204,218,225,249,253,278-300,302,305-323,332,363
+src/sender/rehome.rs
+  s_b105710cb51026::t_1ddc5ea18faf6e 568
+src/sender/uplink_recv.rs
+  s_b105710cb51026::t_c4ad062f389945 12-21,27,33-34,37,44,57,65,89,100,104,160
+src/tests/connection/connection_tests.rs
+  s_b105710cb51026::t_e3329d86fe31f7 1347,1388
+src/tests/connection/link_arrival_tests.rs
+  s_b105710cb51026::t_8acd8a783271ff 24,142
+src/tests/connection/socket_generation_tests.rs
+  s_b105710cb51026::t_e8c8de543aff81 51,96,150,191
+src/tests/protocol/handshake_latency_tests.rs
+  s_b105710cb51026::t_4123702a5e45ed 59
+src/tests/sender/client_forward_dedup_tests.rs
+  s_b105710cb51026::t_f66b102dc81ba4 55-57,62,69,87,90,107,116,127,130,140,165
+src/tests/sender/sender_tests.rs
+  s_b105710cb51026::t_fc8682a2cc5372 455,467,473,486,501-502,512,514,537,552-553,563,565,639
+src/toml_config.rs
+  s_b105710cb51026::t_086ec745376362 25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "28c60eb7ab08cb1c7921730cf213f57cca131d0b",
+  "prompts": {},
+  "sessions": {
+    "s_b105710cb51026": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_b105710cb51026",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
