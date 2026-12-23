@@ -1,0 +1,21 @@
+crates/srtla-core/src/connection/stall_gate.rs
+  s_93af4ac6a0c9bb::t_a8e7b6f3e76183 229-231,233,282-338
+src/tests/selection/stall_deselect_tests.rs
+  s_93af4ac6a0c9bb::t_cadcb5318ce991 305-333
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a47e15500c55bca471ddbc39fefe98fc42d5b2bb",
+  "prompts": {},
+  "sessions": {
+    "s_93af4ac6a0c9bb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_93af4ac6a0c9bb",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
