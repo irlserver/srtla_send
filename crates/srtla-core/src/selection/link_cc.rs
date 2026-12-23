@@ -2,8 +2,7 @@
 //!
 //! A small per-connection state machine that produces a `target_bps` —
 //! a soft cap on the rate the scheduler should push down this link.
-//! `target_bps` is consumed by Enhanced selection (the soft-cap score
-//! multiplier and the BDP in-flight cap), and the sustained `loss_degraded`
+//! `target_bps` is reported in the stats, and the sustained `loss_degraded`
 //! latch feeds the routing loss gate. The instantaneous `BackingOff` state
 //! drives this controller's own bitrate backoff but does not gate routing.
 //!

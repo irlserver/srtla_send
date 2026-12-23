@@ -2,6 +2,7 @@ mod ack_nak;
 pub mod batch_send;
 mod bitrate;
 mod congestion;
+mod delivery;
 mod incoming;
 mod reconnection;
 mod rtt;
@@ -12,6 +13,7 @@ use std::net::IpAddr;
 pub use batch_send::{BATCH_SEND_SIZE, BatchSender};
 pub use bitrate::BitrateTracker;
 pub use congestion::CongestionControl;
+use delivery::{Delivery, ON_PATH_MAX};
 pub use incoming::SrtlaIncoming;
 pub use reconnection::ReconnectionState;
 pub use rtt::RttTracker;
@@ -147,8 +149,7 @@ pub const LINK_WEIGHT_NONE_AT_OR_BELOW_WINDOW: i32 = 10 * WINDOW_MULT;
 /// - `window <= 10 000`: 1 (the weight is ignored, plain capacity balancing).
 ///
 /// A weight of 1 (the default for every link) is exactly 1.0 in every band, so
-/// an unweighted IPs file schedules byte-for-byte as before. Used by classic
-/// selection only.
+/// an unweighted IPs file schedules byte-for-byte as before.
 #[inline]
 pub fn link_weight_multiplier(window: i32, weight: u8) -> f32 {
     let weight = f32::from(weight.clamp(LINK_WEIGHT_MIN, LINK_WEIGHT_MAX));
@@ -180,6 +181,16 @@ pub fn normalise_link_weights(weights: &mut [u8]) {
         *w = *w - lowest + 1;
     }
 }
+
+/// Room over the packets a link needs in flight to keep up its delivery rate.
+/// It lets the rate grow, and it bounds the queue a link can build.
+const IN_FLIGHT_CAP_MULT: f64 = 1.5;
+/// Lowest round trip the cap assumes. Without any queue a packet still counts as
+/// in flight for the batch flush interval (15 ms) and the SRT ACK period (10 ms).
+const IN_FLIGHT_CAP_MIN_RTT_MS: f64 = 25.0;
+/// Lowest cap: what a link without a measured rate may have in flight. It bounds
+/// the burst onto a link that comes back.
+pub const IN_FLIGHT_CAP_MIN_PACKETS: i32 = 16;
 
 /// One outstanding duplicate probe.
 #[derive(Debug, Clone, Copy)]
@@ -448,6 +459,9 @@ pub struct SrtlaConnection {
     /// path. Every entry counts, duplicates included. Monotonic for the life
     /// of this connection object.
     pub(crate) srtla_ack_entries_total: u64,
+    /// What the link delivers and what is still on its path, for
+    /// [`Self::in_flight_cap`].
+    pub(crate) delivery: Delivery,
     /// When the last SRTLA ACK arrived on this link in the current epoch, `0`
     /// before the first. Keepalive replies never stamp it.
     pub(crate) last_srtla_ack_ms: u64,
@@ -509,12 +523,8 @@ pub struct SrtlaConnection {
     /// loss window and would make selection twitchy, so the routing gate
     /// uses the sustained `loss_degraded` latch instead.
     pub cc_backing_off: bool,
-    /// Latest `target_bps` from `LinkCcController::tick_all`. Consumed
-    /// by Enhanced selection as a soft cap: when the link's measured
-    /// throughput approaches this value the link's score is scaled
-    /// down so the scheduler routes less traffic through it before
-    /// loss actually fires. `0` means "no signal" — selection skips
-    /// the cap.
+    /// Latest `target_bps` from `LinkCcController::tick_all`, for the stats.
+    /// Selection bounds a link by [`Self::in_flight_cap`] instead.
     pub cc_target_bps: u64,
     /// Latched verdict from `LinkCongestionState`: the link's
     /// time-decayed loss EWMA has been sustained high (see
@@ -526,7 +536,7 @@ pub struct SrtlaConnection {
     /// traffic so the loss EWMA can recover and clear the latch.
     pub loss_degraded: bool,
     /// Operator link weight from the IPs file (`<ip> <weight>`), normalised so
-    /// the lowest link is 1. Scales this link's classic score through
+    /// the lowest link is 1. Scales this link's score through
     /// [`link_weight_multiplier`]. Survives recovery/reconnect resets: it is
     /// configuration, not link state; only a reload changes it.
     pub link_weight: u8,
@@ -575,6 +585,7 @@ impl SrtlaConnection {
             silence_pulls: 0,
             data_packets_queued_total: 0,
             srtla_ack_entries_total: 0,
+            delivery: Delivery::default(),
             last_srtla_ack_ms: 0,
             srtla_ack_epoch: next_srtla_ack_epoch(),
             conn_timeout_ms: crate::config_snapshot::CONN_TIMEOUT_MS,
@@ -620,11 +631,14 @@ impl SrtlaConnection {
         (score as f32 * self.weight_multiplier()) as i32
     }
 
-    /// Enhanced-mode base score: capacity score weighted by lifecycle phase
-    /// and any active post-rejoin share ramp.
+    /// Enhanced-mode base score: capacity score weighted by operator weight,
+    /// lifecycle phase and any active post-rejoin share ramp.
     #[inline(always)]
     pub(crate) fn effective_base_score(&self, now_ms: u64) -> f64 {
-        self.get_score() as f64 * self.phase.weight() * self.rejoin_ramp_multiplier(now_ms)
+        self.get_score() as f64
+            * f64::from(self.weight_multiplier())
+            * self.phase.weight()
+            * self.rejoin_ramp_multiplier(now_ms)
     }
 
     /// Apply per-tick classifier and CC verdicts from housekeeping.
@@ -670,7 +684,7 @@ impl SrtlaConnection {
         }
     }
 
-    /// Classic-mode score multiplier from this link's operator weight at its
+    /// Score multiplier from this link's operator weight at its
     /// current window (see [`link_weight_multiplier`]).
     #[inline(always)]
     pub fn weight_multiplier(&self) -> f32 {
@@ -683,6 +697,37 @@ impl SrtlaConnection {
     #[inline(always)]
     pub fn load_packets(&self) -> i32 {
         self.in_flight_packets
+            .saturating_add(self.batch_sender.queued_count())
+    }
+
+    /// How many packets this link may have in flight before it is full: those it
+    /// delivers in one round trip without a queue, plus room to grow.
+    ///
+    /// It follows what the link delivers, not what it was sent, so a slow link
+    /// cannot earn a large cap by being given too much. It never holds back a link
+    /// that was idle: the floor lets it start, and then every round trip that fills
+    /// the cap raises the rate and with it the cap.
+    #[inline]
+    pub fn in_flight_cap(&self) -> i32 {
+        let round_trip_s = self.rtt.rtt_min_ms.max(IN_FLIGHT_CAP_MIN_RTT_MS) / 1000.0;
+        ((self.delivery.pps() * round_trip_s * IN_FLIGHT_CAP_MULT) as i32)
+            .clamp(IN_FLIGHT_CAP_MIN_PACKETS, ON_PATH_MAX as i32 - 1)
+    }
+
+    /// Whether this link has more on its path than [`Self::in_flight_cap`].
+    #[inline]
+    pub fn is_over_in_flight_cap(&self) -> bool {
+        self.packets_on_path() > self.in_flight_cap()
+    }
+
+    /// Packets given to this link that its own feedback does not show as arrived
+    /// or lost. Unlike [`Self::load_packets`], feedback from other links does not
+    /// lower it, so it also sees the queue of a slow link whose packets another
+    /// link has delivered meanwhile.
+    #[inline]
+    pub fn packets_on_path(&self) -> i32 {
+        self.delivery
+            .packets_on_path()
             .saturating_add(self.batch_sender.queued_count())
     }
 
@@ -844,6 +889,10 @@ impl SrtlaConnection {
             for (data, seq, send_time_ms) in queue.iter().take(sent) {
                 if let Some(seq) = seq {
                     self.register_sent_payload(data, seq as i32, send_time_ms);
+                }
+                // Probes are queued without a sequence, but they fill the path too.
+                if let Some(seq) = SrtData::sequence_number(data) {
+                    self.delivery.on_send(seq, now);
                 }
             }
             queue.finish_flush(sent, now);
@@ -1064,6 +1113,9 @@ impl SrtlaConnection {
         }
         if rtt::keepalive_echo_proves_delivery(data, now_ms) {
             self.note_delivery_proof(now_ms);
+            if let Some(sent_ms) = Keepalive::timestamp(data) {
+                self.delivery.on_keepalive_echo(sent_ms);
+            }
         }
     }
 
@@ -1180,16 +1232,19 @@ impl SrtlaConnection {
         self.phase.weight()
     }
 
-    /// Count the sequence entries of one SRTLA ACK that arrived on this link
-    /// and stamp delivery proof for this path. Ignored before registration
-    /// completes or when `entries == 0`.
+    /// Take in one SRTLA ACK for `seqs` that arrived on this link, and stamp
+    /// delivery proof for this path. Ignored before registration completes or
+    /// when the ACK is empty.
     #[inline]
-    pub fn note_srtla_ack_arrival(&mut self, entries: usize, now_ms: u64) {
-        if !self.connected || entries == 0 {
+    pub fn note_srtla_ack_arrival(&mut self, seqs: &[u32], now_ms: u64) {
+        if !self.connected || seqs.is_empty() {
             return;
         }
-        self.srtla_ack_entries_total = self.srtla_ack_entries_total.saturating_add(entries as u64);
+        self.srtla_ack_entries_total = self
+            .srtla_ack_entries_total
+            .saturating_add(seqs.len() as u64);
         self.last_srtla_ack_ms = now_ms;
+        self.delivery.on_ack(seqs, now_ms);
         self.note_delivery_proof(now_ms);
     }
 
@@ -1273,6 +1328,7 @@ impl SrtlaConnection {
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
+        self.delivery = Delivery::default();
         self.in_flight_packets = 0;
         // Packets forwarded before REG3 were sent before the receiver knew the
         // link; it owes no proof for them.
@@ -1298,6 +1354,7 @@ impl SrtlaConnection {
         self.packet_log.clear();
         self.probe_log.clear();
         self.pending_naks.clear();
+        self.delivery = Delivery::default();
         self.highest_acked_seq = NO_ACK_YET;
         self.batch_sender.reset();
         self.phase = LinkPhase::Registering;

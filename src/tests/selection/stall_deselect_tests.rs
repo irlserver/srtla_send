@@ -16,7 +16,7 @@ mod tests {
     use srtla_core::utils::now_ms;
 
     use crate::config::{ConfigSnapshot, STALL_ACK_STALE_MS, STALL_MIN_IN_FLIGHT_PACKETS};
-    use crate::test_helpers::create_test_connections;
+    use crate::test_helpers::{create_test_connections, fill_path};
 
     /// Mark a connection as a stalled black hole at `now`: a backlog at the
     /// stall threshold whose last delivery proof is older than the staleness
@@ -300,6 +300,35 @@ mod tests {
         c.last_ack_or_rtt_sample_ms = after;
         c.update_stall_latch(after, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS);
         assert!(!c.stall_latched());
+    }
+
+    #[test]
+    fn a_leftover_backlog_does_not_keep_a_healed_link_out() {
+        // A held-out link's only steady proof is one keepalive echo per second.
+        // On a short round trip the backlog counts as stalled after that same
+        // second, and packets nobody acknowledges stay in the backlog.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(create_test_connections(1));
+        let now = now_ms();
+        let c = &mut conns[0];
+        for i in 0..16 {
+            c.rtt.update_estimate(5, now - 1_600 + i * 100);
+        }
+        make_stalled(c, now);
+        c.update_stall_latch(now, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS);
+        assert!(c.stall_latched());
+
+        let healed = now + 100;
+        for t in healed..healed + 3_000 {
+            if (t - healed).is_multiple_of(1_010) {
+                c.last_ack_or_rtt_sample_ms = t;
+            }
+            c.update_stall_latch(t, STALL_MIN_IN_FLIGHT_PACKETS, STALL_ACK_STALE_MS);
+            if !c.stall_latched() {
+                return;
+            }
+        }
+        panic!("the link proved itself once a second and never came back");
     }
 
     // --- Rejoin-dwell backoff (librist !375, 9dc8c406: a drained link always
@@ -1230,19 +1259,17 @@ mod tests {
 
     #[test]
     fn stall_gate_and_in_flight_cap_never_combine_into_blackout() {
-        use srtla_core::selection::enhanced::in_flight_cap_exceeded;
-
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut conns = rt.block_on(create_test_connections(2));
         let now = now_ms();
 
         make_stalled(&mut conns[0], now);
-        // Healthy by the latch metric (fresh proof) but over its BDP cap:
-        // a tiny CC target caps in-flight at 1 packet against the 64 carried.
+        // Healthy by the latch metric (fresh proof) but over its in-flight cap:
+        // it has not shown a rate that needs the 64 packets it carries.
         make_healthy_busy(&mut conns[1], now);
-        conns[1].cc_target_bps = 100_000;
+        fill_path(&mut conns[1], 64);
         assert!(
-            in_flight_cap_exceeded(&conns[1]),
+            conns[1].is_over_in_flight_cap(),
             "precondition: sibling must be over its in-flight cap"
         );
 

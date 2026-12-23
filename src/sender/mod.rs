@@ -189,8 +189,8 @@ pub async fn run_sender_with_config(
     // Weak-link classifier. Its per-link `weak` verdict is consumed by
     // Enhanced selection as an admission gate.
     let mut weak_link_filter = srtla_core::selection::classifier::WeakLinkFilter::new();
-    // Per-link CC soft-cap controller. `cc_target_bps` feeds the soft-cap
-    // multiplier and in-flight cap; `loss_degraded` feeds the loss gate.
+    // Per-link CC controller. `loss_degraded` feeds the loss gate;
+    // `cc_target_bps` is reported in the stats.
     let mut link_cc_controller = srtla_core::selection::link_cc::LinkCcController::new();
 
     // An IP list that waits for its receiver lookup. The lookup runs beside the

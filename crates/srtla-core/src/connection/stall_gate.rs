@@ -226,61 +226,11 @@ impl SrtlaConnection {
     /// can deliver again, and un-gating on it flaps payload back onto a
     /// still-marginal link. Proof going stale mid-run resets the run.
     pub fn update_stall_latch(&mut self, now_ms: u64, min_in_flight: i32, stale_ceiling_ms: u64) {
-        // Escalation from the fast tier: a silence-pulled link receives no
-        // payload, so cumulative ACKs drain the backlog and the raw
-        // `is_stalled` in-flight precondition can never fire again. If the
-        // pull is still held when the delivery proof goes fully stale, the
-        // stall is sustained, not a micro-pause — latch it so recovery goes
-        // through the dwell and probes instead of a cold readmit.
-        //
-        // A pull that engaged on unproven sends alone escalates on the same
-        // floor as the unproven-send arm: before it, a correlated gap in the
-        // link's return traffic (or one late echo) is not yet evidence that
-        // the path is dead, and the pull is released as soon as the link
-        // speaks again. A pull that engaged on a full backlog keeps the
-        // RTT-scaled window even after the backlog drains.
-        let mut escalate_after_ms = self.effective_stall_stale_ms(stale_ceiling_ms);
-        if !self.silence_pull_on_backlog {
-            escalate_after_ms =
-                escalate_after_ms.max(crate::config_snapshot::STALL_UNPROVEN_STALE_FLOOR_MS);
-        }
-        let proof_age_ms = now_ms.saturating_sub(self.last_ack_or_rtt_sample_ms);
-        let escalates = self.silence_pulled
-            && self.last_ack_or_rtt_sample_ms != 0
-            && proof_age_ms >= escalate_after_ms;
-        let arm = self
-            .stall_arm(now_ms, min_in_flight, stale_ceiling_ms)
-            .or(escalates.then_some("silence pull"));
-        if let Some(arm) = arm {
-            if self.stall_latched_since_ms == 0 {
-                // Judge the rejoin that just ended before starting a new gate:
-                // one that could not outlast its probation earns a longer wait
-                // for the next retry, one that did clears the penalty outright.
-                let probation_ms = self
-                    .effective_stall_stale_ms(stale_ceiling_ms)
-                    .saturating_mul(crate::config_snapshot::STALL_REJOIN_PROBATION_MULT);
-                self.stall_rejoin_backoff = stall_rejoin_backoff_next(
-                    self.stall_rejoin_backoff,
-                    self.stall_released_at_ms,
-                    now_ms.saturating_sub(self.stall_released_at_ms),
-                    probation_ms,
-                );
-                debug!(
-                    "{}: stall latch engaged ({arm}: {} in flight, {} unproven sends, proof {} ms \
-                     old), rejoin dwell now {}x",
-                    self.label,
-                    self.load_packets(),
-                    self.unproven_sends,
-                    proof_age_ms,
-                    self.stall_rejoin_backoff
-                );
-                self.stall_latched_since_ms = now_ms;
-                self.stall_gate_events += 1;
-            }
-            self.stall_recovery_since_ms = 0;
-            return;
-        }
+        // Whether a latched link comes back is for its proof alone to decide. The
+        // signals that engage the latch use a window as short as one keepalive
+        // period, so a leftover backlog would restart the dwell on every echo.
         if self.stall_latched_since_ms == 0 {
+            self.engage_stall_latch(now_ms, min_in_flight, stale_ceiling_ms);
             return;
         }
 
@@ -327,6 +277,63 @@ impl SrtlaConnection {
             // not that it can carry the stream (see `rejoin_ramp_multiplier`).
             self.arm_rejoin_ramp(now_ms, base_dwell_ms, true);
         }
+    }
+
+    /// Latch the link if [`Self::is_stalled`] fires, or if a silence pull has
+    /// lasted until the proof went stale.
+    fn engage_stall_latch(&mut self, now_ms: u64, min_in_flight: i32, stale_ceiling_ms: u64) {
+        // Escalation from the fast tier: a silence-pulled link receives no
+        // payload, so cumulative ACKs drain the backlog and the raw
+        // `is_stalled` in-flight precondition can never fire again. If the
+        // pull is still held when the delivery proof goes fully stale, the
+        // stall is sustained, not a micro-pause — latch it so recovery goes
+        // through the dwell and probes instead of a cold readmit.
+        //
+        // A pull that engaged on unproven sends alone escalates on the same
+        // floor as the unproven-send arm: before it, a correlated gap in the
+        // link's return traffic (or one late echo) is not yet evidence that
+        // the path is dead, and the pull is released as soon as the link
+        // speaks again. A pull that engaged on a full backlog keeps the
+        // RTT-scaled window even after the backlog drains.
+        let mut escalate_after_ms = self.effective_stall_stale_ms(stale_ceiling_ms);
+        if !self.silence_pull_on_backlog {
+            escalate_after_ms =
+                escalate_after_ms.max(crate::config_snapshot::STALL_UNPROVEN_STALE_FLOOR_MS);
+        }
+        let proof_age_ms = now_ms.saturating_sub(self.last_ack_or_rtt_sample_ms);
+        let escalates = self.silence_pulled
+            && self.last_ack_or_rtt_sample_ms != 0
+            && proof_age_ms >= escalate_after_ms;
+        let arm = self
+            .stall_arm(now_ms, min_in_flight, stale_ceiling_ms)
+            .or(escalates.then_some("silence pull"));
+        let Some(arm) = arm else {
+            return;
+        };
+        // Judge the rejoin that just ended before starting a new gate:
+        // one that could not outlast its probation earns a longer wait
+        // for the next retry, one that did clears the penalty outright.
+        let probation_ms = self
+            .effective_stall_stale_ms(stale_ceiling_ms)
+            .saturating_mul(crate::config_snapshot::STALL_REJOIN_PROBATION_MULT);
+        self.stall_rejoin_backoff = stall_rejoin_backoff_next(
+            self.stall_rejoin_backoff,
+            self.stall_released_at_ms,
+            now_ms.saturating_sub(self.stall_released_at_ms),
+            probation_ms,
+        );
+        debug!(
+            "{}: stall latch engaged ({arm}: {} in flight, {} unproven sends, proof {} ms old), \
+             rejoin dwell now {}x",
+            self.label,
+            self.load_packets(),
+            self.unproven_sends,
+            proof_age_ms,
+            self.stall_rejoin_backoff
+        );
+        self.stall_latched_since_ms = now_ms;
+        self.stall_gate_events += 1;
+        self.stall_recovery_since_ms = 0;
     }
 
     /// Start the post-rejoin share ramp, unless one is already running.

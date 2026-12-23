@@ -22,7 +22,7 @@ SRTLA Sender is a Rust implementation of the SRTLA bonding sender. SRTLA is a SR
 - SRT ACK and NAK handling with correct NAK attribution to sending uplink. In enhanced mode a NAK for a resend (a retransmit copy or a same-link repeat) only clears the entry and does not shrink the window, while classic mode charges it like `srtla_send.c`. In enhanced mode a NAK for a first send is charged only once the link's own SRTLA ACKs show the packet was lost, or after a 1 s fallback
 - Burst NAK penalty for connections experiencing packet loss bursts
 - Keepalives with RTT measurement and time-based window recovery
-- Dynamic path selection: score = window / (in_flight + 1)
+- Dynamic path selection: score = window / (in_flight + 1), times the optional link weight. Enhanced mode also bounds each link by what it delivers
 - Live IP list reload via SIGHUP (Unix)
 - Runtime configuration via stdin (no restart required)
 
@@ -258,8 +258,9 @@ therefore a plain non-blocking syscall.
   `ENOBUFS`) and goes out with a later flush. Dropping it would lose packets in
   every short burst on a single link.
 - **A refused packet still counts against the link.** Its load is what is in
-  flight plus what is queued (`SrtlaConnection::load_packets`), and the score, the
-  in-flight cap and the stall gate all use that. The link also owes delivery proof
+  flight plus what is queued (`SrtlaConnection::load_packets`), and the score and
+  the stall gate use that. The in-flight cap counts it from the moment it is
+  queued too. The link also owes delivery proof
   for a packet from the moment it is queued. If only sent packets counted, a link
   that takes nothing would look idle and keep getting packets.
 - **A refused packet that another link has delivered is not sent.** A link that
@@ -273,6 +274,31 @@ therefore a plain non-blocking syscall.
 Loopback never fills a send buffer. The unit tests cover the queue through the
 `send` closure of `SrtlaConnection::flush_batch`, but a real stall shows only on
 Linux with a rate limit (`tc`) on the uplink.
+
+### A link is bounded by what it delivers
+
+In enhanced mode a link is full when it has more packets on its path than 1.5
+times what it delivers in a round trip (`SrtlaConnection::in_flight_cap`). A full
+link is skipped while another link has room. Without this a slow modem builds a
+queue of seconds, and every packet in it is a hole the receiver waits for.
+
+- **The rate comes from the link's own SRTLA ACKs**, not from what it was sent. A
+  cap that follows the sent rate grows with the overload it should stop.
+- **What is on the path comes from the link's own feedback too**
+  (`connection::delivery`). The in-flight count does not work here: when the
+  resend of a queued packet arrives over another link, the cumulative SRT ACK
+  clears it everywhere, and the slow link looks empty.
+  Packets still in our own queue count as well, whatever a keepalive echo says.
+- **The floor is 16 packets.** A link without a measured rate can start with that,
+  and it bounds the burst onto a link that comes back.
+- **A late or lossy link takes the overflow, up to its own cap.** It gets nothing
+  while a better link has room. Skipping every full link as soon as *any* link has
+  room looks simpler, but it pushes too much onto late links: in the simulator the
+  loss next to a link with a 500 ms round trip went from 0.02 % to 8 %.
+- **Full is not dead.** A link that is full and silent for a moment is often a live
+  link with loss, so the stall guard does not use the cap. A dead link gets at most
+  one cap of packets, which at low rates is too few for the stall guard to act. It
+  then stays full until it answers.
 
 ### Resends go over another link
 

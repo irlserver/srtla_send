@@ -73,7 +73,7 @@ mod tests {
     async fn a_socket_replacement_starts_a_new_epoch_and_clears_the_age() {
         let mut conns = create_test_connections(1).await;
         let now = now_ms();
-        conns[0].note_srtla_ack_arrival(10, now);
+        conns[0].note_srtla_ack_arrival(&[0; 10], now);
         let before = conns[0].srtla_ack_epoch();
         conns[0].reset_for_reconnect(now + 1);
         assert_ne!(conns[0].srtla_ack_epoch(), before);
