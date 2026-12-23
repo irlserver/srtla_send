@@ -125,8 +125,8 @@ pub async fn handle_housekeeping(
             // moving to a newly-resolved receiver address — see
             // `super::rehome` for why it is all-or-nothing and why a bond with
             // any live uplink is never touched. It also decides for itself
-            // whether DNS actually drifted and whether the rate limit permits
-            // an attempt; `false` means nothing changed and the existing
+            // whether there is another address to move to and whether the rate
+            // limit permits an attempt; `false` means nothing changed and the existing
             // behaviour below stands.
             let dead_for_ms = now_ms.saturating_sub(*failed_at);
             if rehome
@@ -550,6 +550,12 @@ mod tests {
             }
         }
 
+        fn receiver_answers(&mut self) {
+            let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+            let uplink = self.connections[0].conn_id;
+            self.reg.process_registration_packet(uplink, &ngp, 0);
+        }
+
         /// Drop every uplink and stamp its last reconnect attempt past the test
         /// window so housekeeping reaches the all-failed branch rather than
         /// spending the tick on per-link socket reconnections.
@@ -627,6 +633,7 @@ mod tests {
     async fn a_dead_bond_with_unchanged_dns_is_not_re_homed() {
         let old = remote(1);
         let mut fixture = RehomeFixture::new(old).await;
+        fixture.receiver_answers();
         // Answer with a reordered multi-A set that still lists our address.
         let resolver = StubResolver::new(vec![Some(vec![remote(7), old])]);
         let mut gate = RehomeGate::with_resolver(true, resolver.clone());
@@ -715,7 +722,8 @@ mod tests {
             "every uplink registers from scratch at the new address"
         );
 
-        // Still dead and still drifting, but inside the rate-limit window.
+        // The new address has answered and died too, inside the rate-limit window.
+        fixture.receiver_answers();
         fixture.kill_all_uplinks(moved_at);
         let fired = fixture
             .tick(&mut gate, moved_at + GLOBAL_TIMEOUT_MS + 1_000)
