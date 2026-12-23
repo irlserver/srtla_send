@@ -192,6 +192,15 @@ impl SrtlaRegistrationManager {
         }
     }
 
+    /// The socket of `conn_id` did not take the packet from [`Self::packet_for`].
+    /// Nothing will answer a REG1 that never left, so the next REG_NGP may start
+    /// one on any uplink. A REG2 needs nothing, because the next tick repeats it.
+    pub fn send_failed(&mut self, conn_id: u64) {
+        if self.pending_reg2_conn == Some(conn_id) {
+            self.end_reg1_wait(0);
+        }
+    }
+
     /// Whether an answer to `conn_id`'s REG1, or to its REG2 with a new id, may
     /// still be on its way. A new socket would throw it away.
     ///

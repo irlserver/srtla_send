@@ -6,13 +6,14 @@ use srtla_core::connection::{SrtlaConnection, SrtlaIncoming};
 use srtla_core::registration::SrtlaRegistrationManager;
 use srtla_core::selection::select_connection_idx;
 use srtla_core::seq::srt_ack_last_acked;
+use srtla_protocol::{ControlPacket, SRTLA_TYPE_REG_NGP};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, trace, warn};
 
 use super::client_dedup::ClientDedup;
 use super::client_pin::{ClientPin, ClientVerdict};
-use super::connections::{recover_connection, send_registration};
+use super::connections::{count_answered, recover_connection, send_registration};
 use super::no_link_log::{NoLinkLog, log_event};
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIoMap, UplinkPacket};
@@ -289,6 +290,11 @@ pub(crate) async fn handle_uplink_packet_at(
         return;
     }
     if let Some(idx) = connections.iter().position(|c| c.conn_id == packet.conn_id) {
+        // Only now matters here. A link can go silent or be heard again, and a
+        // reload can remove it, since the last tick counted.
+        if ControlPacket::packet_type(&packet.bytes) == Some(SRTLA_TYPE_REG_NGP) {
+            count_answered(connections, reg, now_ms);
+        }
         match super::uplink_recv::process_uplink_packet_at(
             &mut connections[idx],
             reg,
@@ -521,7 +527,7 @@ pub fn handle_srt_datagram(
         return;
     }
 
-    let session_isn = srtla_protocol::ControlPacket::parse_session_start(pkt);
+    let session_isn = ControlPacket::parse_session_start(pkt);
     let previous = client_pin.addr();
     match client_pin.admit(src, session_isn.is_some(), packet_time_ms) {
         ClientVerdict::Drop => {

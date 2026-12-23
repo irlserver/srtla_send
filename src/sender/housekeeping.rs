@@ -8,7 +8,7 @@ use srtla_core::registration::SrtlaRegistrationManager;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, warn};
 
-use super::connections::{reconnect_uplink, recover_connection, send_registration};
+use super::connections::{count_answered, reconnect_uplink, recover_connection, send_registration};
 use super::rehome::RehomeGate;
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
@@ -93,8 +93,7 @@ pub async fn handle_housekeeping(
         }
     }
 
-    let answered = connections.iter().filter(|c| c.is_answered(now_ms)).count();
-    reg.set_active_connections(answered);
+    count_answered(connections, reg, now_ms);
 
     // Check for connection failures and output appropriate error messages
     // This matches the C implementation's connection_housekeeping logic

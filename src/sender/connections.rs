@@ -30,7 +30,17 @@ pub fn send_registration(
         && let Err(e) = io.socket.send(&pkt)
     {
         debug!("{}: failed to send a registration: {e}", conn.label);
+        reg.send_failed(conn.conn_id);
     }
+}
+
+/// Tell the handshake how many registered uplinks the receiver answers.
+pub(super) fn count_answered(
+    connections: &[SrtlaConnection],
+    reg: &mut SrtlaRegistrationManager,
+    now: u64,
+) {
+    reg.set_active_connections(connections.iter().filter(|c| c.is_answered(now)).count());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -635,6 +645,26 @@ mod tests {
                 .is_err(),
             "the answer brings a new id, and then every uplink sends it"
         );
+    }
+
+    /// Nothing will answer a REG1 that the socket did not take.
+    #[tokio::test]
+    async fn a_refused_reg1_does_not_hold_up_the_others() {
+        let (connections, mut conn_io) = pinned_bond().await;
+        let [first, second] = [connections[0].conn_id, connections[1].conn_id];
+        // An IPv4 socket cannot send to an IPv6 address.
+        let sock = create_uplink_socket("127.0.0.1".parse().unwrap()).unwrap();
+        conn_io.get_mut(&first).unwrap().socket =
+            Arc::new(BatchUdpSocket::new(sock, "[::1]:9".parse().unwrap()).unwrap());
+        let mut reg = SrtlaRegistrationManager::new();
+        let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+        reg.process_registration_packet(first, &ngp, now_ms());
+        assert_eq!(reg.pending_reg2_conn(), Some(first));
+
+        send_registration(&connections[0], &conn_io, &mut reg);
+
+        reg.process_registration_packet(second, &ngp, now_ms());
+        assert_eq!(reg.pending_reg2_conn(), Some(second));
     }
 
     fn remote_via(
