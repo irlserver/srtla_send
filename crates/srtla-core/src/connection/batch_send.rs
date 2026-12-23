@@ -25,25 +25,27 @@
 //! - `Normal` (default, 500 kbps – 5 Mbps): batch=16. The proven
 //!   Moblin sweet spot.
 //! - `HighLoad` (> 5 Mbps): batch=32. Bigger batches amortise socket
-//!   syscalls better; future sendmmsg work benefits more here.
+//!   syscalls better.
 //!
 //! Flush interval stays at 15 ms across regimes — going longer on
 //! idle links would add latency when traffic returns, going shorter
 //! under load would defeat the syscall-amortisation we batch for.
-//! The `set_regime` setter is called from `housekeeping` based on each
-//! connection's `current_bitrate_bps` snapshot.
+//! Housekeeping picks the regime from each connection's
+//! `current_bitrate_bps` snapshot.
 
-use smallvec::SmallVec;
-use tracing::debug;
-
-/// Max datagrams per `sendmmsg` batch. Defined here (core) so the pure
-/// `drain()` return type and the shell's `net::send_all_datagrams` chunking
-/// agree on one value without core depending on the socket layer.
+/// Max datagrams per `sendmmsg` batch, so the largest batch regime fits in one
+/// syscall.
 pub const BATCH_SEND_SIZE: usize = 32;
 
-/// One drained datagram view awaiting transmission: `(bytes, seq, queue_time_ms)`.
-/// `seq` is `Some` for tracked data packets and `None` for untracked ones.
-pub type DrainedPacket<'a> = (&'a [u8], Option<u32>, u64);
+/// Most packets one link keeps queued. A link whose send buffer is full keeps
+/// what the kernel refused. Its score falls with every packet in the queue, so
+/// other links take over long before this limit. It is reached when a stalled
+/// link is the only one, and then a packet that waits longer arrives too late.
+const MAX_QUEUED_PACKETS: usize = 256;
+
+/// One queued datagram: `(bytes, seq, queue_time_ms)`. `seq` is `Some` for
+/// tracked data packets and `None` for untracked ones.
+pub type QueuedDatagram<'a> = (&'a [u8], Option<u32>, u64);
 
 #[derive(Copy, Clone, Debug)]
 struct QueuedPacket {
@@ -51,50 +53,6 @@ struct QueuedPacket {
     len: u32,
     seq: Option<u32>,
     queue_time_ms: u64,
-}
-
-/// Contiguous drained batch of datagrams ready for `sendmmsg`.
-///
-/// Holds a single flat byte slab plus per-packet metadata. Return it to
-/// [`BatchSender::recycle`] after sending so steady-state flushes reuse the
-/// backing buffers without allocating.
-#[derive(Debug, Default)]
-pub struct DrainedBatch {
-    buf: Vec<u8>,
-    entries: Vec<QueuedPacket>,
-}
-
-impl DrainedBatch {
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = DrainedPacket<'_>> {
-        self.entries.iter().map(|e| {
-            let start = e.offset as usize;
-            let end = start + e.len as usize;
-            (&self.buf[start..end], e.seq, e.queue_time_ms)
-        })
-    }
-
-    #[inline]
-    pub fn datagrams(&self) -> SmallVec<&[u8], BATCH_SEND_SIZE> {
-        self.entries
-            .iter()
-            .map(|e| {
-                let start = e.offset as usize;
-                let end = start + e.len as usize;
-                &self.buf[start..end]
-            })
-            .collect()
-    }
 }
 
 /// Bitrate above which a connection is treated as high-load.
@@ -132,10 +90,7 @@ pub enum BatchRegime {
 }
 
 impl BatchRegime {
-    /// Stable string used in stats / telemetry. Public; called from
-    /// future stats-export work even when nothing in this crate's
-    /// own tree consumes it.
-    #[allow(dead_code)]
+    /// Stable string used in stats / telemetry.
     pub fn as_str(self) -> &'static str {
         match self {
             BatchRegime::LowActivity => "low_activity",
@@ -169,8 +124,7 @@ impl BatchRegime {
 /// Batch sender that queues packets and flushes them efficiently.
 ///
 /// Stores packet bytes in a single contiguous slab (`buf`) so idle links hold
-/// zero bytes, active batches stay tightly packed in cache, and draining moves
-/// the slab by ownership without copying packet payloads.
+/// zero bytes and active batches stay tightly packed in cache.
 #[derive(Debug)]
 pub struct BatchSender {
     /// Contiguous payload bytes for all queued packets.
@@ -179,7 +133,10 @@ pub struct BatchSender {
     /// Metadata (byte slice bounds, sequence number, queue time) per queued packet.
     entries: Vec<QueuedPacket>,
 
-    /// `now_ms()` of the last drain. Drives the 15ms time-flush window against
+    /// How many of `entries` the kernel refused in the last flush.
+    refused: usize,
+
+    /// `now_ms()` of the last flush. Drives the 15ms time-flush window against
     /// the injected monotonic clock — no wall/`Instant` clock lives here so the
     /// queue is pure, testable state and the actual send lifts to the shell.
     last_flush_ms: u64,
@@ -201,14 +158,23 @@ impl BatchSender {
         Self {
             buf: Vec::new(),
             entries: Vec::new(),
+            refused: 0,
             last_flush_ms: 0,
             regime: BatchRegime::default(),
         }
     }
 
-    /// Queue a data packet for batched sending
+    /// Whether the queue takes no more packets.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_QUEUED_PACKETS
+    }
+
+    /// Queue a data packet for batched sending.
     ///
-    /// Returns true if the queue should be flushed (threshold reached)
+    /// Returns true if the queue should be flushed: a whole batch arrived since
+    /// the last flush. Packets the kernel refused do not count, so a link with a
+    /// full send buffer is not flushed again for every single packet.
     #[inline]
     pub fn queue_packet(&mut self, data: &[u8], seq: Option<u32>, current_time_ms: u64) -> bool {
         let offset = self.buf.len() as u32;
@@ -221,7 +187,7 @@ impl BatchSender {
             queue_time_ms: current_time_ms,
         });
 
-        self.entries.len() >= self.regime.batch_size()
+        self.entries.len() - self.refused >= self.regime.batch_size()
     }
 
     /// Update the batch regime from the connection's observed bitrate (bps).
@@ -237,7 +203,6 @@ impl BatchSender {
     }
 
     /// Current batch regime (for telemetry).
-    #[allow(dead_code)]
     #[inline]
     pub fn regime(&self) -> BatchRegime {
         self.regime
@@ -245,7 +210,7 @@ impl BatchSender {
 
     /// Check if the queue needs flushing based on time.
     ///
-    /// `now_ms` is the injected monotonic clock; a drain is due once the queue
+    /// `now_ms` is the injected monotonic clock; a flush is due once the queue
     /// has held packets for at least [`FLUSH_INTERVAL_MS`].
     #[inline]
     pub fn needs_time_flush(&self, now_ms: u64) -> bool {
@@ -266,41 +231,47 @@ impl BatchSender {
         self.entries.len() as i32
     }
 
-    /// Drain the queue, returning every queued datagram with its tracking info.
-    ///
-    /// Pure: it performs no I/O. The queue is emptied and the flush window is
-    /// re-armed at `now_ms`; the shell transmits the returned bytes (see
-    /// `send_all_datagrams`) and hands the batch back to [`Self::recycle`] so
-    /// the backing buffer capacity is reused on the next flush.
-    pub fn drain(&mut self, now_ms: u64) -> DrainedBatch {
-        self.last_flush_ms = now_ms;
-        if self.entries.is_empty() {
-            return DrainedBatch::default();
-        }
-
-        let packet_count = self.entries.len();
-        let out = DrainedBatch {
-            buf: std::mem::take(&mut self.buf),
-            entries: std::mem::take(&mut self.entries),
-        };
-
-        if packet_count > 1 {
-            debug!("Batch drain: {} packets ready to send", packet_count);
-        }
-
-        out
+    /// The queued datagrams, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = QueuedDatagram<'_>> {
+        self.entries.iter().map(|e| {
+            let start = e.offset as usize;
+            (
+                &self.buf[start..start + e.len as usize],
+                e.seq,
+                e.queue_time_ms,
+            )
+        })
     }
 
-    /// Return a drained batch's backing allocations for reuse on the next queue cycle.
-    #[inline]
-    pub fn recycle(&mut self, mut batch: DrainedBatch) {
-        if self.buf.capacity() == 0 && batch.buf.capacity() > 0 {
-            batch.buf.clear();
-            self.buf = batch.buf;
+    /// Forget the refused packets for which `is_delivered` holds. A link that takes
+    /// packets again must not start with a burst that other links have replaced.
+    pub fn discard_refused(&mut self, is_delivered: impl Fn(u32) -> bool) {
+        let mut refused = self.refused;
+        self.entries.retain(|entry| {
+            let was_refused = refused > 0;
+            refused = refused.saturating_sub(1);
+            !(was_refused && entry.seq.is_some_and(&is_delivered))
+        });
+    }
+
+    /// Record a flush at `now_ms` that sent the oldest `sent` packets. The rest
+    /// stays queued for the next one.
+    pub fn finish_flush(&mut self, sent: usize, now_ms: u64) {
+        self.last_flush_ms = now_ms;
+        self.refused = self.entries.len() - sent;
+        if self.refused == 0 {
+            self.buf.clear();
+            self.entries.clear();
+            return;
         }
-        if self.entries.capacity() == 0 && batch.entries.capacity() > 0 {
-            batch.entries.clear();
-            self.entries = batch.entries;
+        let bytes_sent = self.entries[sent].offset;
+        if bytes_sent == 0 {
+            return;
+        }
+        self.buf.drain(..bytes_sent as usize);
+        self.entries.drain(..sent);
+        for entry in &mut self.entries {
+            entry.offset -= bytes_sent;
         }
     }
 
@@ -308,6 +279,7 @@ impl BatchSender {
     pub fn reset(&mut self) {
         self.buf.clear();
         self.entries.clear();
+        self.refused = 0;
         self.last_flush_ms = 0;
     }
 }
@@ -358,6 +330,58 @@ mod tests {
 
         assert!(sender.entries.is_empty());
         assert!(sender.buf.is_empty());
+    }
+
+    #[test]
+    fn refused_packets_stay_queued_in_order() {
+        let mut sender = BatchSender::new();
+        for i in 0..BATCH_SIZE_THRESHOLD as u32 {
+            sender.queue_packet(&i.to_be_bytes(), Some(i), 0);
+        }
+        sender.finish_flush(5, 10);
+
+        let last = BATCH_SIZE_THRESHOLD as u32;
+        for i in last..last + BATCH_SIZE_THRESHOLD as u32 - 1 {
+            assert!(
+                !sender.queue_packet(&i.to_be_bytes(), Some(i), 10),
+                "no flush before another whole batch"
+            );
+        }
+        let i = 2 * last - 1;
+        assert!(sender.queue_packet(&i.to_be_bytes(), Some(i), 10));
+        assert!(
+            sender
+                .iter()
+                .map(|(data, seq, _)| (data.to_vec(), seq))
+                .eq((5..2 * last).map(|i| (i.to_be_bytes().to_vec(), Some(i))))
+        );
+
+        sender.finish_flush(sender.entries.len(), 20);
+        assert!(!sender.has_queued_packets() && sender.buf.is_empty());
+    }
+
+    #[test]
+    fn only_refused_packets_are_discarded_when_delivered_elsewhere() {
+        let mut sender = BatchSender::new();
+        let queue = |sender: &mut BatchSender, seqs: std::ops::Range<u32>| {
+            for i in seqs {
+                sender.queue_packet(&i.to_be_bytes(), Some(i), 0);
+            }
+        };
+        queue(&mut sender, 0..8);
+        sender.finish_flush(2, 10);
+        queue(&mut sender, 8..12);
+
+        // A new session may start below the last ACK of the old one, so a packet
+        // that was never offered to the kernel is always sent.
+        sender.discard_refused(|seq| seq <= 4 || seq >= 10);
+        sender.finish_flush(1, 20);
+        assert!(
+            sender
+                .iter()
+                .map(|(data, ..)| data.to_vec())
+                .eq((6..12u32).map(|i| i.to_be_bytes().to_vec()))
+        );
     }
 
     #[test]

@@ -249,7 +249,7 @@ pub fn in_flight_cap_packets(cc_target_bps: u64, rtt_min_ms: f64) -> Option<i32>
 #[inline(always)]
 pub fn in_flight_cap_exceeded(c: &SrtlaConnection) -> bool {
     in_flight_cap_packets(c.cc_target_bps, c.telemetry(0).rtt_min_ms)
-        .map(|cap| c.in_flight_packets > cap)
+        .map(|cap| c.load_packets() > cap)
         .unwrap_or(false)
 }
 

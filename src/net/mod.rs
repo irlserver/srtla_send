@@ -26,16 +26,13 @@ pub use socket::{
     DnsResolver, ReceiverResolver, ResolvedAddrs, SourceIpBinder, UplinkBinder,
     create_uplink_socket, resolve_remote_all, select_remote_for_source,
 };
-use srtla_core::connection::BATCH_SEND_SIZE;
 
 /// How far a batch flush got before the socket refused it.
 ///
 /// A batch is several datagrams and `sendmmsg` reports a short send rather than
 /// blocking, so a failure lands *mid-batch*: `sent` datagrams are confirmed
 /// away and the remaining `total - sent` never left the host. The shell needs
-/// that split to describe the failure truthfully — see
-/// `sender::packet_handler::flush_connection`, which is where the unconfirmed
-/// remainder is accounted for.
+/// that split to describe the failure truthfully.
 #[derive(Debug)]
 pub struct BatchSendError {
     /// Datagrams the kernel confirmed before the failure.
@@ -62,45 +59,70 @@ impl std::error::Error for BatchSendError {
     }
 }
 
-/// Send every datagram to the link's peer, chunking into `sendmmsg` syscalls.
+/// Send the datagrams to the link's peer without waiting, and return how many the
+/// kernel took.
 ///
-/// This is the I/O half of a batch flush: the pure [`srtla_core::connection::BatchSender`]
-/// drains the queue, and this transmits the bytes. `sendmmsg` may accept fewer
-/// datagrams than offered (a short send once the socket buffer fills), so it
-/// loops until the whole batch is away. A no-progress send (`Ok(0)`) is treated
-/// as an error so the link is retried rather than livelocked.
+/// This is the I/O half of [`srtla_core::connection::SrtlaConnection::flush_batch`].
+/// A full send buffer ends the flush early. Waiting for room would hold up every
+/// other uplink, because one task serves them all.
 ///
-/// On failure the error carries how many datagrams were confirmed sent first,
-/// so the caller never has to claim a whole batch was delivered when only a
-/// prefix of it was.
-pub async fn send_all_datagrams(
+/// Any other failure carries how many datagrams were sent first, so the caller
+/// never has to claim a whole batch was delivered when only a prefix of it was.
+pub fn send_all_datagrams(
     socket: &BatchUdpSocket,
     bufs: &[&[u8]],
-) -> Result<(), BatchSendError> {
-    let total = bufs.len();
+) -> Result<usize, BatchSendError> {
     let mut sent = 0;
-    while sent < total {
-        let take = (total - sent).min(BATCH_SEND_SIZE);
-        match socket.send_batch(&bufs[sent..sent + take]).await {
-            Ok(0) => {
-                return Err(BatchSendError {
-                    sent,
-                    total,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "sendmmsg accepted no datagrams",
-                    ),
-                });
-            }
+    while sent < bufs.len() {
+        match socket.send_batch(&bufs[sent..]) {
+            Ok(0) => break,
             Ok(n) => sent += n,
-            Err(e) => {
+            Err(e) if is_send_buffer_full(&e) => break,
+            // A signal interrupted the syscall before it queued anything.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(source) => {
                 return Err(BatchSendError {
                     sent,
-                    total,
-                    source: e,
+                    total: bufs.len(),
+                    source,
                 });
             }
         }
     }
-    Ok(())
+    Ok(sent)
+}
+
+/// `EWOULDBLOCK` when the socket's buffer is full, `ENOBUFS` when the interface
+/// queue is.
+fn is_send_buffer_full(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENOBUFS)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::is_send_buffer_full;
+
+    #[test]
+    fn only_a_full_buffer_leaves_the_link_alone() {
+        assert!(is_send_buffer_full(&Error::from(ErrorKind::WouldBlock)));
+        #[cfg(unix)]
+        {
+            assert!(is_send_buffer_full(&Error::from_raw_os_error(
+                libc::ENOBUFS
+            )));
+            assert!(!is_send_buffer_full(&Error::from_raw_os_error(
+                libc::ENETUNREACH
+            )));
+        }
+    }
 }

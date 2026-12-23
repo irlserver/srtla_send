@@ -117,14 +117,14 @@ pub fn delivery_proof_is_timely(smooth_rtt_ms: f64, budget_ms: u32) -> bool {
 impl SrtlaConnection {
     /// Whether this link carries enough unanswered payload for silence or
     /// stale proof to mean a stall: an in-flight backlog of at least
-    /// `min_in_flight`, or unproven sends that are due (see
+    /// `min_in_flight` (see [`Self::load_packets`]), or unproven sends that are due (see
     /// [`Self::unproven_sends_due`]). The second arm is what sees a dead path
     /// at moderate rates, where NAKs and cumulative ACKs arriving over the
     /// healthy links keep draining the first. An idle link meets neither, so
     /// its keepalive cadence alone never gates it.
     #[inline]
     pub fn has_stall_load(&self, min_in_flight: i32, now_ms: u64) -> bool {
-        self.in_flight_packets >= min_in_flight || self.unproven_sends_due(now_ms)
+        self.load_packets() >= min_in_flight || self.unproven_sends_due(now_ms)
     }
 
     /// Whether this link owes proof for
@@ -203,7 +203,7 @@ impl SrtlaConnection {
         }
         let proof_age_ms = now_ms.saturating_sub(self.last_ack_or_rtt_sample_ms);
         let stale_ms = self.effective_stall_stale_ms(stale_ceiling_ms);
-        if self.in_flight_packets >= min_in_flight && proof_age_ms >= stale_ms {
+        if self.load_packets() >= min_in_flight && proof_age_ms >= stale_ms {
             return Some("in-flight backlog");
         }
         // The unproven-send arm also fires on links whose only steady proof
@@ -269,7 +269,7 @@ impl SrtlaConnection {
                     "{}: stall latch engaged ({arm}: {} in flight, {} unproven sends, proof {} ms \
                      old), rejoin dwell now {}x",
                     self.label,
-                    self.in_flight_packets,
+                    self.load_packets(),
                     self.unproven_sends,
                     proof_age_ms,
                     self.stall_rejoin_backoff
@@ -659,7 +659,7 @@ impl SrtlaConnection {
         if self.is_briefly_silent(now_ms, min_in_flight, stale_ceiling_ms) {
             if !self.silence_pulled {
                 self.silence_pulls += 1;
-                self.silence_pull_on_backlog = self.in_flight_packets >= min_in_flight;
+                self.silence_pull_on_backlog = self.load_packets() >= min_in_flight;
                 debug!(
                     "{}: silence pull engaged ({}: {} in flight, {} unproven sends)",
                     self.label,
@@ -668,7 +668,7 @@ impl SrtlaConnection {
                     } else {
                         "unproven sends"
                     },
-                    self.in_flight_packets,
+                    self.load_packets(),
                     self.unproven_sends
                 );
             }

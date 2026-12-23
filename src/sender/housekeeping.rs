@@ -2,12 +2,13 @@ use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
 use smallvec::SmallVec;
+use srtla_core::config_snapshot::ConfigSnapshot;
 use srtla_core::connection::SrtlaConnection;
 use srtla_core::registration::SrtlaRegistrationManager;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
-use super::connections::{reconnect_uplink, recover_connection};
+use super::connections::{reconnect_uplink, recover_connection, send_registration};
 use super::rehome::RehomeGate;
 use super::sequence::SequenceTracker;
 use super::uplink::{ConnIoMap, ConnectionId, ReaderHandle, UplinkPacket, restart_reader_for};
@@ -25,133 +26,58 @@ pub async fn handle_housekeeping(
     reg: &mut SrtlaRegistrationManager,
     seq_tracker: &mut SequenceTracker,
     receiver_host: &str,
-    classic: bool,
+    config: &ConfigSnapshot,
     now_ms: u64,
     all_failed_at: &mut Option<u64>,
     reader_handles: &mut HashMap<ConnectionId, ReaderHandle>,
     packet_tx: &UnboundedSender<UplinkPacket>,
     rehome: &mut RehomeGate,
 ) -> Result<()> {
-    // If we're waiting on a REG2 response past the timeout, proactively retry REG1
-    let current_ms = now_ms;
-    let _ = reg.clear_pending_if_timed_out(current_ms);
-
-    if reg.is_probing() {
-        let was_probing = true;
-        reg.check_probing_complete(current_ms);
-        // If probing just completed, reset grace period for the selected connection
-        if !reg.is_probing()
-            && was_probing
-            && let Some(selected) = reg.selected_conn_id()
-            && let Some(conn) = connections.iter_mut().find(|c| c.conn_id == selected)
-        {
-            conn.reset_startup_grace(current_ms);
-            debug!(
-                "{}: Reset grace period after being selected for initial registration",
-                conn.label
-            );
-        }
-    }
+    let uplinks: SmallVec<u64, 4> = connections.iter().map(|c| c.conn_id).collect();
+    reg.check_timeouts(&uplinks, now_ms);
 
     // housekeeping: drive registration, send keepalives
     for conn in connections.iter_mut() {
-        // Simple reconnect-on-timeout, then allow reg driver to proceed
-        if conn.is_timed_out(current_ms) {
-            if conn.try_begin_reconnect(current_ms) {
-                let label = conn.label.clone();
-                if conn.telemetry(current_ms).connection_established_ms == 0 {
-                    debug!("{} initial registration timed out; retrying", label);
-                } else {
-                    warn!("{} timed out; attempting full socket reconnection", label);
-                }
-                // Perform full socket reconnection (re-opens the socket in the
-                // I/O map; the connection itself owns no socket).
-                match conn_io.get_mut(&conn.conn_id) {
-                    Some(io) => {
-                        if let Err(e) =
-                            reconnect_uplink(conn, io, receiver_host, seq_tracker, current_ms).await
-                        {
-                            warn!("{} failed to reconnect: {}", label, e);
-                            // Fall back to recovery if reconnect fails
-                            recover_connection(conn, seq_tracker);
-                        } else {
-                            restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
-                        }
-                    }
-                    None => {
-                        warn!("{} has no I/O entry; marking for recovery", label);
-                        recover_connection(conn, seq_tracker);
-                    }
-                }
-
-                match reg.pending_reg2_conn() {
-                    Some(id) if id == conn.conn_id => {
-                        info!("{} marked for recovery; re-sending REG1", label);
-                        let pkt = reg.build_reg1_for(conn.conn_id, current_ms);
-                        if let Some(io) = conn_io.get(&conn.conn_id)
-                            && let Err(e) = io.socket.send(&pkt).await
-                        {
-                            warn!("Failed to send REG1 to {label}: {e:?}");
-                        }
-                    }
-                    Some(_) => {
-                        debug!(
-                            "{} timed out but another uplink is awaiting REG2; deferring",
-                            label
-                        );
-                    }
-                    None => {
-                        info!("{} marked for recovery; re-sending REG2", label);
-                        let pkt = reg.build_reg2(conn.conn_id);
-                        if let Some(io) = conn_io.get(&conn.conn_id)
-                            && let Err(e) = io.socket.send(&pkt).await
-                        {
-                            warn!("Failed to send REG2 to {label}: {e:?}");
-                        }
-                    }
-                }
-            } else if conn.try_begin_probe(current_ms) {
-                // Between slow rebuilds: re-send the registration on the existing
-                // socket, so a link that is back registers within ~1 s.
-                // Only REG2, and only while no handshake is pending: re-sending REG1
-                // would push the shared REG2 deadline out every second, so a pending
-                // handshake on a link that stays dead would never time out and no
-                // other link could take over.
-                let label = conn.label.clone();
-                if reg.pending_reg2_conn().is_none() {
-                    let pkt = reg.build_reg2(conn.conn_id);
-                    debug!("{} still timed out; probing with a registration", label);
-                    if let Some(io) = conn_io.get(&conn.conn_id)
-                        && let Err(e) = io.socket.send(&pkt).await
-                    {
-                        debug!("Failed to probe {label}: {e:?}");
-                    }
-                }
+        let timed_out = conn.check_timeout(config.conn_timeout_ms, now_ms);
+        if timed_out && !reg.is_answer_due(conn.conn_id, now_ms) && conn.try_begin_reconnect(now_ms)
+        {
+            let label = conn.label.clone();
+            if conn.telemetry(now_ms).connection_established_ms == 0 {
+                debug!("{} initial registration timed out; retrying", label);
             } else {
-                debug!("{} timed out but in retry interval", conn.label);
+                warn!("{} timed out; attempting full socket reconnection", label);
             }
+            // Perform full socket reconnection (re-opens the socket in the
+            // I/O map; the connection itself owns no socket).
+            match conn_io.get_mut(&conn.conn_id) {
+                Some(io) => {
+                    if let Err(e) = reconnect_uplink(conn, io, receiver_host, seq_tracker, now_ms) {
+                        warn!("{} failed to reconnect: {}", label, e);
+                        // Fall back to recovery if reconnect fails
+                        recover_connection(conn, seq_tracker);
+                    } else {
+                        restart_reader_for(conn, io.socket.clone(), reader_handles, packet_tx);
+                    }
+                }
+                None => {
+                    warn!("{} has no I/O entry; marking for recovery", label);
+                    recover_connection(conn, seq_tracker);
+                }
+            }
+        }
+
+        // Before the keepalive, so that its echo proves a repaired link at once.
+        if !conn.is_answered(now_ms) {
+            send_registration(conn, conn_io, reg);
+        }
+        if timed_out {
             continue;
         }
 
-        // A registered link that has gone silent may only have a new outside
-        // address, which the receiver does not answer until a REG2 names it.
-        // Sent before the keepalive, so that the echo proves the link right away.
-        // Not while a REG1 is unanswered: its answer changes the group id.
-        if reg.pending_reg2_conn().is_none() && conn.try_begin_refresh(current_ms) {
-            let label = conn.label.clone();
-            debug!("{label} is silent; re-sending its registration");
-            let pkt = reg.build_reg2(conn.conn_id);
-            if let Some(io) = conn_io.get(&conn.conn_id)
-                && let Err(e) = io.socket.send(&pkt).await
-            {
-                debug!("Failed to refresh {label}: {e:?}");
-            }
-        }
-
-        if let Some(ka) = conn.housekeeping_tick(classic, current_ms)
+        if let Some(ka) = conn.housekeeping_tick(config.mode.is_classic(), now_ms)
             && let Some(io) = conn_io.get(&conn.conn_id)
         {
-            let _ = io.socket.send(&ka).await;
+            let _ = io.socket.send(&ka);
         }
 
         // The reader task self-heals via CONN_TIMEOUT, but a task death
@@ -167,41 +93,21 @@ pub async fn handle_housekeeping(
         }
     }
 
-    // Update active connections count (matches C implementation behavior)
-    // C code resets active_connections=0 then counts non-timed-out connections
-    reg.update_active_connections(connections);
-
-    // drive registration (send REG1/REG2 as needed)
-    let sends = reg.reg_driver_pending_sends(connections, current_ms);
-    if let Some((conn_id, pkt)) = sends.reg1
-        && let Some(conn) = connections.iter().find(|c| c.conn_id == conn_id)
-        && let Some(io) = conn_io.get(&conn.conn_id)
-        && let Err(e) = io.socket.send(&pkt).await
-    {
-        warn!("Failed to send REG1 to uplink {conn_id:x}: {e:?}");
-    }
-    if let Some(pkt) = sends.broadcast_reg2 {
-        for (i, conn) in connections.iter().enumerate() {
-            if let Some(io) = conn_io.get(&conn.conn_id)
-                && io.socket.send(&pkt).await.is_ok()
-            {
-                debug!("REG2 → uplink #{i} sent");
-            }
-        }
-    }
+    let answered = connections.iter().filter(|c| c.is_answered(now_ms)).count();
+    reg.set_active_connections(answered);
 
     // Check for connection failures and output appropriate error messages
     // This matches the C implementation's connection_housekeeping logic
     let active_connections = connections
         .iter()
-        .filter(|c| !c.is_timed_out(current_ms))
+        .filter(|c| !c.is_timed_out(now_ms))
         .count();
 
     if active_connections == 0 {
         if all_failed_at.is_none() {
             // Monotonic ms stamp on the single now_ms() clock; the all-links-failed
-            // timeout below is a plain difference against the per-tick current_ms.
-            *all_failed_at = Some(current_ms);
+            // timeout below is a plain difference against the per-tick now_ms.
+            *all_failed_at = Some(now_ms);
         }
 
         if reg.has_connected {
@@ -212,7 +118,7 @@ pub async fn handle_housekeeping(
         // so a transient all-down blip only trips after a full GLOBAL_TIMEOUT_MS of
         // sustained failure, not the instant uptime exceeds it.
         if let Some(failed_at) = all_failed_at
-            && current_ms.saturating_sub(*failed_at) > GLOBAL_TIMEOUT_MS
+            && now_ms.saturating_sub(*failed_at) > GLOBAL_TIMEOUT_MS
         {
             // The bond is genuinely dead: every uplink is timed out and has
             // stayed that way for a full all-failed window. That, and only
@@ -223,7 +129,7 @@ pub async fn handle_housekeeping(
             // whether DNS actually drifted and whether the rate limit permits
             // an attempt; `false` means nothing changed and the existing
             // behaviour below stands.
-            let dead_for_ms = current_ms.saturating_sub(*failed_at);
+            let dead_for_ms = now_ms.saturating_sub(*failed_at);
             if rehome
                 .try_rehome(
                     connections,
@@ -234,14 +140,14 @@ pub async fn handle_housekeeping(
                     packet_tx,
                     receiver_host,
                     dead_for_ms,
-                    current_ms,
+                    now_ms,
                 )
                 .await
             {
                 // The bond now points somewhere new and is re-registering from
                 // REG1. Re-arm the timer so the fresh handshake gets a full
                 // window before the bond is declared unrecoverable again.
-                *all_failed_at = Some(current_ms);
+                *all_failed_at = Some(now_ms);
                 return Ok(());
             }
 
@@ -268,13 +174,19 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use srtla_core::utils::now_ms;
+    use srtla_protocol::{
+        ControlPacket, SRTLA_TYPE_KEEPALIVE, SRTLA_TYPE_REG_NGP, SRTLA_TYPE_REG1, SRTLA_TYPE_REG2,
+    };
 
     use super::*;
     use crate::net::StubResolver;
+    use crate::sender::connections::rebuild_uplink_socket;
     use crate::sender::uplink::{create_uplink_channel, sync_readers};
     use crate::test_helpers::{
         create_test_conn_io_map, create_test_connection, create_test_connections,
     };
+
+    const NGP: [u8; 2] = SRTLA_TYPE_REG_NGP.to_be_bytes();
 
     #[tokio::test]
     async fn dead_reader_is_restarted_for_active_connection() {
@@ -309,7 +221,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             now_ms(),
             &mut all_failed_at,
             &mut reader_handles,
@@ -325,6 +237,179 @@ mod tests {
             !reader_handles.get(&conn_id).unwrap().handle.is_finished(),
             "housekeeping must respawn the dead reader for the still-active connection"
         );
+    }
+
+    /// What one uplink did over a number of ticks.
+    struct Ticked {
+        /// (tick, source port, packet type) of every registration sent.
+        sent: Vec<(u64, u16, u16)>,
+        /// The first tick that reported the bond as failed.
+        failed_at: Option<u64>,
+    }
+
+    impl Ticked {
+        /// The ticks whose registration left from a new socket.
+        fn rebuilt_at(&self) -> Vec<u64> {
+            self.sent
+                .windows(2)
+                .filter(|w| w[0].1 != w[1].1)
+                .map(|w| w[1].0)
+                .collect()
+        }
+    }
+
+    /// Tick one uplink once a second against a receiver that never answers.
+    /// `prepare` puts the uplink and the handshake into their starting state.
+    async fn tick_one_uplink(
+        ticks: u64,
+        config: ConfigSnapshot,
+        prepare: impl FnOnce(&mut SrtlaConnection, &mut SrtlaRegistrationManager, u64),
+    ) -> Ticked {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut connections: SmallVec<SrtlaConnection, 4> =
+            smallvec::smallvec![create_test_connection().await];
+        let mut conn_io = create_test_conn_io_map(&connections);
+        let io = conn_io.get_mut(&connections[0].conn_id).unwrap();
+        io.remote = receiver.local_addr().unwrap();
+        let t0 = 1_000_000;
+        rebuild_uplink_socket(&mut connections[0], io, &mut SequenceTracker::new(), t0).unwrap();
+        // A receiver that has answered before.
+        let mut reg = SrtlaRegistrationManager::new();
+        let id = connections[0].conn_id;
+        reg.process_registration_packet(id, &NGP, t0 - 100_000);
+        reg.check_timeouts(&[id], t0 - 1_000);
+        prepare(&mut connections[0], &mut reg, t0);
+
+        let (packet_tx, _packet_rx) = create_uplink_channel();
+        let mut reader_handles = HashMap::new();
+        let mut all_failed_at = None;
+        let mut ticked = Ticked {
+            sent: Vec::new(),
+            failed_at: None,
+        };
+        for tick in 0..ticks {
+            let result = handle_housekeeping(
+                &mut connections,
+                &mut conn_io,
+                &mut reg,
+                &mut SequenceTracker::new(),
+                "127.0.0.1",
+                &config,
+                t0 + tick * 1_000,
+                &mut all_failed_at,
+                &mut reader_handles,
+                &packet_tx,
+                &mut RehomeGate::new(false),
+            )
+            .await;
+            if result.is_err() && ticked.failed_at.is_none() {
+                ticked.failed_at = Some(tick);
+            }
+            let mut buf = [0u8; 512];
+            while let Ok(Ok((n, from))) = tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                receiver.recv_from(&mut buf),
+            )
+            .await
+            {
+                let packet_type = ControlPacket::packet_type(&buf[..n]).unwrap();
+                if packet_type != SRTLA_TYPE_KEEPALIVE {
+                    ticked.sent.push((tick, from.port(), packet_type));
+                }
+            }
+        }
+        ticked
+    }
+
+    /// Four rebuilds a second apart, then one every 5 s, and a registration on
+    /// every tick in between on the socket the link has.
+    #[tokio::test]
+    async fn a_dead_link_registers_every_second_between_its_rebuilds() {
+        let ticked = tick_one_uplink(14, ConfigSnapshot::default(), |conn, _, now| {
+            conn.reconnection.connection_established_ms = now - 50_000;
+            conn.mark_for_recovery();
+        })
+        .await;
+        let ticks: Vec<u64> = ticked.sent.iter().map(|sent| sent.0).collect();
+        assert_eq!(ticks, (0..14).collect::<Vec<_>>(), "one per tick");
+        assert_eq!(ticked.rebuilt_at(), [1, 2, 3, 8, 13]);
+    }
+
+    /// A new socket is not a sign of life. If it restarted the startup grace, a bond
+    /// that never comes up would never count as failed.
+    #[tokio::test]
+    async fn a_bond_that_never_registers_fails_despite_its_rebuilds() {
+        let ticked = tick_one_uplink(18, ConfigSnapshot::default(), |conn, _, now| {
+            *conn = SrtlaConnection::new_registering(
+                conn.conn_id,
+                conn.label.clone(),
+                conn.local_ip,
+                now,
+            );
+        })
+        .await;
+        let ticks: Vec<u64> = ticked.sent.iter().map(|sent| sent.0).collect();
+        assert_eq!(ticks, (0..18).collect::<Vec<_>>(), "one per tick");
+        assert_eq!(ticked.rebuilt_at(), [5, 10, 15]);
+        assert_eq!(ticked.failed_at, Some(16), "5 s of grace, then over 10 s");
+    }
+
+    #[tokio::test]
+    async fn no_socket_is_rebuilt_while_a_reg1_is_unanswered() {
+        let ticked = tick_one_uplink(6, ConfigSnapshot::default(), |conn, reg, now| {
+            conn.reconnection.connection_established_ms = now - 50_000;
+            conn.mark_for_recovery();
+            reg.process_registration_packet(conn.conn_id, &NGP, now);
+        })
+        .await;
+        let sent: Vec<(u64, u16)> = ticked.sent.iter().map(|s| (s.0, s.2)).collect();
+        assert_eq!(
+            sent,
+            [
+                (0, SRTLA_TYPE_REG1),
+                (4, SRTLA_TYPE_REG2),
+                (5, SRTLA_TYPE_REG2)
+            ]
+        );
+        assert_eq!(ticked.rebuilt_at(), [4, 5], "once the wait is over");
+    }
+
+    /// A receiver that lost the group answers the REG2 of a silent link with
+    /// REG_NGP. SRT gives up after 5 s, so the bond must act on it before then.
+    #[tokio::test]
+    async fn a_silent_bond_accepts_a_reg_ngp_before_its_links_time_out() {
+        for (heard_ms_ago, silent) in [(1_000, false), (2_000, true)] {
+            let mut fixture = RehomeFixture::new(remote(1)).await;
+            let now = now_ms();
+            fixture.keep_all_uplinks_live(now - heard_ms_ago);
+            fixture.reg.set_active_connections(2);
+            fixture
+                .tick(&mut RehomeGate::new(false), now)
+                .await
+                .unwrap();
+            let id = fixture.connections[0].conn_id;
+            assert!(!fixture.connections[0].is_timed_out(now));
+            fixture.reg.process_registration_packet(id, &NGP, now);
+            assert_eq!(fixture.reg.pending_reg2_conn().is_some(), silent);
+        }
+    }
+
+    /// Selection does not run on an idle bond, so the tick has to apply the setting.
+    #[tokio::test]
+    async fn an_idle_link_keeps_its_socket_for_the_configured_timeout() {
+        for (conn_timeout_ms, rebuilt_at) in [(12_000, &[][..]), (5_000, &[1][..])] {
+            let config = ConfigSnapshot {
+                conn_timeout_ms,
+                ..ConfigSnapshot::default()
+            };
+            let ticked = tick_one_uplink(2, config, |conn, _, now| {
+                conn.connected = true;
+                conn.last_received = Some(now - 4_500);
+            })
+            .await;
+            assert_eq!(ticked.sent.len(), 2, "it re-registers in place meanwhile");
+            assert_eq!(ticked.rebuilt_at(), rebuilt_at);
+        }
     }
 
     /// The all-uplinks-failed timeout must measure time *since* the links failed,
@@ -368,7 +453,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             t0,
             &mut all_failed_at,
             &mut reader_handles,
@@ -386,7 +471,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             t0 + GLOBAL_TIMEOUT_MS - 1000,
             &mut all_failed_at,
             &mut reader_handles,
@@ -406,7 +491,7 @@ mod tests {
             &mut reg,
             &mut seq_tracker,
             "127.0.0.1",
-            false,
+            &ConfigSnapshot::default(),
             t0 + GLOBAL_TIMEOUT_MS + 1000,
             &mut all_failed_at,
             &mut reader_handles,
@@ -463,7 +548,6 @@ mod tests {
             for conn in self.connections.iter_mut() {
                 conn.connected = true;
                 conn.last_received = Some(now);
-                conn.reset_startup_grace(now);
             }
         }
 
@@ -485,7 +569,7 @@ mod tests {
                 &mut self.reg,
                 &mut self.seq_tracker,
                 "rec.example.com",
-                false,
+                &ConfigSnapshot::default(),
                 now,
                 &mut self.all_failed_at,
                 &mut self.reader_handles,
@@ -625,8 +709,11 @@ mod tests {
              again"
         );
         assert!(
-            fixture.reg.is_probing(),
-            "the bond re-registers from scratch, starting with RTT probing"
+            fixture
+                .connections
+                .iter()
+                .all(|c| fixture.reg.is_awaiting_reg3(c.conn_id)),
+            "every uplink registers from scratch at the new address"
         );
 
         // Still dead and still drifting, but inside the rate-limit window.

@@ -9,7 +9,7 @@ mod stall_gate;
 
 use std::net::IpAddr;
 
-pub use batch_send::{BATCH_SEND_SIZE, BatchSender, DrainedBatch, DrainedPacket};
+pub use batch_send::{BATCH_SEND_SIZE, BatchSender};
 pub use bitrate::BitrateTracker;
 pub use congestion::CongestionControl;
 pub use incoming::SrtlaIncoming;
@@ -21,7 +21,7 @@ use srtla_protocol::*;
 pub use stall_gate::{delivery_proof_is_timely, rejoin_ramp_multiplier, stall_rejoin_backoff_next};
 use tracing::debug;
 
-use crate::seq::NO_ACK_YET;
+use crate::seq::{NO_ACK_YET, seq_after};
 
 pub const STARTUP_GRACE_MS: u64 = 5_000;
 
@@ -455,14 +455,15 @@ pub struct SrtlaConnection {
     /// Unique across the process, so a link removed and re-added never
     /// repeats an earlier epoch.
     pub(crate) srtla_ack_epoch: u64,
-    /// Per-link liveness timeout in ms. Refreshed from the config snapshot on
-    /// every selection pass so `is_timed_out` (called from paths that do not
-    /// carry a config) always sees the current runtime value.
+    /// Per-link liveness timeout in ms. Refreshed from the config on every
+    /// selection pass and every housekeeping tick, so `is_timed_out` (called from
+    /// paths that do not carry a config) sees the current value even while no
+    /// data flows.
     pub(crate) conn_timeout_ms: u64,
     /// One-way delivery deadline in ms — the receive buffer the SRT peer
-    /// declared in its handshake. Refreshed from the config snapshot alongside
-    /// `conn_timeout_ms`, for the same reason: `update_stall_latch` runs from
-    /// paths that do not carry a config. Zero until the handshake crosses (see
+    /// declared in its handshake. Refreshed from the config snapshot on every
+    /// selection pass, because `update_stall_latch` runs from paths that do not
+    /// carry a config. Zero until the handshake crosses (see
     /// [`crate::config_snapshot::ConfigSnapshot::negotiated_latency_ms`]).
     pub(crate) delay_budget_ms: u32,
     // Sub-structs for organized state management
@@ -676,29 +677,42 @@ impl SrtlaConnection {
         link_weight_multiplier(self.window, self.link_weight)
     }
 
+    /// Packets given to this link that are not acknowledged: those in flight and
+    /// those still queued. Counting a packet as soon as it is queued lowers the
+    /// link's score before the next packet is routed.
+    #[inline(always)]
+    pub fn load_packets(&self) -> i32 {
+        self.in_flight_packets
+            .saturating_add(self.batch_sender.queued_count())
+    }
+
     #[inline(always)]
     pub fn get_score(&self) -> i32 {
         if !self.connected {
             return -1;
         }
-        // Mirror C's select_conn(): score = window / (in_flight + 1).
-        // Include queued (not-yet-flushed) packets so the score drops immediately
-        // when a packet is queued, matching C's reg_pkt() which increments
-        // in_flight_pkts per packet before the next select_conn() call.
-        let total_in_flight = self
-            .in_flight_packets
-            .saturating_add(self.batch_sender.queued_count());
-        let denom = total_in_flight.saturating_add(1).max(1);
-        self.window / denom
+        self.window / self.load_packets().saturating_add(1).max(1)
     }
 
     /// Queue a data packet for batched sending.
     ///
     /// Returns true if the batch queue is full and needs to be flushed.
-    /// The caller should call `flush_batch()` when this returns true or when
-    /// the flush timer fires.
+    /// The caller should call [`Self::flush_batch`] when this returns true or when
+    /// the flush timer fires. Drops the packet when the queue takes no more, which
+    /// happens only while the socket takes nothing either.
     #[inline]
     pub fn queue_data_packet(&mut self, data: &[u8], seq: Option<u32>, send_time_ms: u64) -> bool {
+        if seq.is_some() {
+            // Counted before the kernel takes the packet, or a link whose send
+            // buffer stays full would never owe proof for what it was given.
+            if self.unproven_sends == 0 {
+                self.first_unproven_send_ms = send_time_ms;
+            }
+            self.unproven_sends = self.unproven_sends.saturating_add(1);
+        }
+        if self.batch_sender.is_full() {
+            return false;
+        }
         if seq.is_some() {
             self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
         }
@@ -721,6 +735,9 @@ impl SrtlaConnection {
     /// represents payload this link owes, and a NAK for that sequence stays
     /// attributed to the link that actually carried the stream data.
     pub fn queue_probe_packet(&mut self, data: &[u8], seq: u32, send_time_ms: u64) -> bool {
+        if self.batch_sender.is_full() {
+            return false;
+        }
         self.data_packets_queued_total = self.data_packets_queued_total.saturating_add(1);
         self.bitrate.update_on_send(data.len() as u64);
         self.record_probe(seq as i32, send_time_ms);
@@ -779,12 +796,6 @@ impl SrtlaConnection {
         Some(self.queue_probe_packet(&probe, seq, send_time_ms))
     }
 
-    /// Whether this connection has queued packets or needs a time-based batch flush.
-    #[inline]
-    pub fn has_batch_work(&self, now_ms: u64) -> bool {
-        self.batch_sender.has_queued_packets() || self.batch_sender.needs_time_flush(now_ms)
-    }
-
     /// Whether the event loop should keep the 15 ms batch/NAK flush timer armed.
     #[inline]
     pub fn needs_flush_timer(&self) -> bool {
@@ -803,60 +814,52 @@ impl SrtlaConnection {
         self.batch_sender.has_queued_packets()
     }
 
-    /// Check if there are any pending NAKs awaiting timeout or SRTLA ACK settlement.
-    #[inline]
-    pub fn has_pending_naks(&self) -> bool {
-        !self.pending_naks.is_empty()
-    }
-
-    /// Drain the batch queue for transmission.
+    /// Send the batch queue with `send`, which gets the queued datagrams and
+    /// returns how many of them the kernel took.
     ///
-    /// Pure builder: registers each tracked packet as in-flight and returns the
-    /// queued datagrams. The shell sends them (see `net::send_all_datagrams`)
-    /// and must, on *any* send error, put the link into recovery — the shell
-    /// funnels every flush path through one helper so none can skip it (see
-    /// `sender::packet_handler::flush_connection`).
-    ///
-    /// In-flight registration is deliberately optimistic and covers the whole
-    /// batch, including a suffix a partial send never put on the wire:
-    /// [`Self::mark_for_recovery`] clears `packet_log` and zeroes
-    /// `in_flight_packets` wholesale, so registering the confirmed prefix only
-    /// would buy nothing and would cost a second pass over the batch on the hot
-    /// path. What makes the accounting truthful is the guarantee that a failed
-    /// flush always recovers.
-    ///
-    /// Does **not** stamp `last_sent`: that records when bytes actually reached
-    /// the socket, so the shell stamps it with [`Self::note_sent`] once the I/O
-    /// is confirmed. Empty when nothing was queued.
-    pub fn take_batch(&mut self, now: u64) -> DrainedBatch {
-        let batch = self.batch_sender.drain(now);
-        if batch.is_empty() {
-            return batch;
+    /// Only those are registered as in flight. The rest stays queued, so a link
+    /// with a full send buffer keeps the low score its load deserves, and a short
+    /// burst waits for the next flush instead of being lost. What another link has
+    /// delivered by then is not sent. After an error the
+    /// caller must put the link into recovery (see
+    /// `sender::packet_handler::flush_connection`), which empties the queue.
+    pub fn flush_batch<E>(
+        &mut self,
+        now: u64,
+        send: impl FnOnce(&[&[u8]]) -> Result<usize, E>,
+    ) -> Result<(), E> {
+        if !self.batch_sender.has_queued_packets() {
+            return Ok(());
         }
-        for (data, seq, send_time_ms) in batch.iter() {
-            if let Some(s) = seq {
-                let seq = s as i32;
-                self.register_packet(seq, send_time_ms);
-                if self.unproven_sends == 0 {
-                    self.first_unproven_send_ms = send_time_ms;
-                }
-                self.unproven_sends = self.unproven_sends.saturating_add(1);
-                // A NAK usually clears the original from the log before SRT
-                // resends it, so the repeat check in `register_packet` cannot
-                // see this copy is a resend. The retransmit flag can.
-                if SrtData::is_retransmit(data) {
-                    self.packet_log.insert(seq, None);
+        let mut queue = std::mem::take(&mut self.batch_sender);
+        let highest_acked = self.highest_acked_seq;
+        queue.discard_refused(|seq| {
+            highest_acked != NO_ACK_YET && !seq_after(seq as i32, highest_acked)
+        });
+        let datagrams: SmallVec<&[u8], BATCH_SEND_SIZE> =
+            queue.iter().map(|(data, ..)| data).collect();
+        let result = send(&datagrams);
+        drop(datagrams);
+        if let Ok(sent) = result {
+            for (data, seq, send_time_ms) in queue.iter().take(sent) {
+                if let Some(seq) = seq {
+                    self.register_sent_payload(data, seq as i32, send_time_ms);
                 }
             }
+            queue.finish_flush(sent, now);
         }
-        batch
+        self.batch_sender = queue;
+        result.map(|_| ())
     }
 
-    /// Return a drained batch's backing buffers to this connection's `BatchSender`
-    /// so subsequent flushes reuse the allocation without hitting the allocator.
-    #[inline]
-    pub fn recycle_batch(&mut self, batch: DrainedBatch) {
-        self.batch_sender.recycle(batch);
+    fn register_sent_payload(&mut self, data: &[u8], seq: i32, send_time_ms: u64) {
+        self.register_packet(seq, send_time_ms);
+        // A NAK usually clears the original from the log before SRT resends it,
+        // so the repeat check in `register_packet` cannot see this copy is a
+        // resend. The retransmit flag can.
+        if SrtData::is_retransmit(data) {
+            self.packet_log.insert(seq, None);
+        }
     }
 
     /// Build an extended keepalive packet and record that it was sent.
@@ -917,38 +920,32 @@ impl SrtlaConnection {
         true
     }
 
-    /// Between slow socket rebuilds: whether to re-send the registration on the
-    /// existing socket on this tick (and record it). See `ReconnectionState::begin_probe`.
-    pub fn try_begin_probe(&mut self, now_ms: u64) -> bool {
-        self.reconnection.begin_probe(now_ms)
+    /// Whether the receiver answers this link: it is registered and has been heard
+    /// from recently.
+    ///
+    /// A registered link goes unanswered when its path fails, when the receiver
+    /// loses the group, or when a NAT gives the link a new outside address. Only a
+    /// REG2 on the link can tell these apart, and only a REG2 repairs the last two.
+    pub fn is_answered(&self, now_ms: u64) -> bool {
+        self.connected
+            && self.last_received.is_some_and(|heard| {
+                now_ms.saturating_sub(heard)
+                    < reconnection::silence_limit_ms(self.get_smooth_rtt_ms())
+            })
     }
 
-    /// Whether this registered link has been silent long enough to re-send its
-    /// registration on the existing socket on this tick (and record it). The
-    /// receiver may know the link under an address that a NAT has since changed,
-    /// and only a REG2 teaches it the new one. See
-    /// [`ReconnectionState::begin_refresh`].
-    pub fn try_begin_refresh(&mut self, now_ms: u64) -> bool {
-        let Some(last_received) = self.last_received else {
-            return false;
-        };
-        if !self.connected || self.is_timed_out(now_ms) {
-            return false;
-        }
-        let srtt_ms = self.get_smooth_rtt_ms();
-        self.reconnection
-            .begin_refresh(now_ms, last_received, srtt_ms)
-    }
-
-    /// Reset the initial-registration startup grace window from `now_ms`.
-    pub fn reset_startup_grace(&mut self, now_ms: u64) {
-        self.reconnection.reset_startup_grace(now_ms);
+    /// Apply the configured connection timeout and check the link against it. The
+    /// housekeeping tick does this, because selection, which also applies the
+    /// setting, does not run while no packets arrive.
+    pub fn check_timeout(&mut self, conn_timeout_ms: u64, now_ms: u64) -> bool {
+        self.conn_timeout_ms = conn_timeout_ms;
+        self.is_timed_out(now_ms)
     }
 
     /// Transition this link into the registered state after REG3 arrives.
     ///
     /// A link that is registered already gets a REG3 when it re-sent its
-    /// registration in place ([`Self::try_begin_refresh`]). That only shows that
+    /// registration in place (see [`Self::is_answered`]). That only shows that
     /// the receiver knows the link again: the packets in flight, the window and
     /// the loss history still describe this path, so they stay.
     pub fn on_registered(&mut self, now_ms: u64) {
@@ -963,10 +960,10 @@ impl SrtlaConnection {
         self.reconnection.mark_established(&self.label, now_ms);
     }
 
-    /// Mark this link unregistered after REG_ERR arrives.
+    /// The receiver refused this link. It may refuse the address, so the link
+    /// needs a new socket.
     pub fn on_registration_error(&mut self) {
-        self.connected = false;
-        self.last_received = None;
+        self.mark_for_recovery();
     }
 
     /// Record inbound liveness from any non-registration packet on this link.
@@ -980,20 +977,6 @@ impl SrtlaConnection {
         if self.connected || !self.reconnection.is_established() {
             self.last_received = Some(now_ms);
         }
-    }
-
-    /// Build a REG2 probe packet and arm the startup grace window.
-    ///
-    /// Pure builder: the shell sends the returned bytes. `now` is both the
-    /// grace-window anchor and the probe's send timestamp.
-    pub fn probe_reg2_packet(
-        &mut self,
-        probe_id: &[u8; SRTLA_ID_LEN],
-        now: u64,
-    ) -> [u8; SRTLA_TYPE_REG2_LEN] {
-        let pkt = RegPacket::reg2(probe_id);
-        self.reconnection.reset_startup_grace(now);
-        pkt
     }
 
     pub fn is_rtt_stable(&self) -> bool {
@@ -1446,8 +1429,5 @@ impl SrtlaConnection {
         self.congestion.reset();
         self.rtt.reset();
         self.bitrate.reset(now);
-
-        // The attempt count survives: only REG3 proves the link is back.
-        self.reconnection.on_socket_rebuilt(now);
     }
 }

@@ -317,10 +317,7 @@ mod tests {
         /// Drain `link`'s send batch onto the wire.
         fn flush(&mut self, link: usize, now: u64) {
             let batch = self.conns[link].take_batch(now);
-            if batch.is_empty() {
-                return;
-            }
-            for (data, _, _) in batch.iter() {
+            for data in &batch {
                 let Some(seq) = srtla_protocol::SrtData::sequence_number(data) else {
                     continue;
                 };

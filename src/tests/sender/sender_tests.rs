@@ -5,7 +5,6 @@ mod tests {
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr};
 
-    use smallvec::SmallVec;
     use srtla_core::connection::PENDING_NAK_TIMEOUT_MS;
     use srtla_core::mode::SchedulingMode;
     use srtla_core::registration::SrtlaRegistrationManager;
@@ -545,9 +544,8 @@ mod tests {
         let mut seq_tracker = SequenceTracker::new();
         let mut reg = SrtlaRegistrationManager::new();
         let awaiting_reg2 = connections[1].conn_id;
-        let awaiting_reg3 = connections[2].conn_id;
-        reg.set_pending_reg2_conn(Some(awaiting_reg2));
-        reg.arm_reg3_gate(awaiting_reg3);
+        let ngp = srtla_protocol::SRTLA_TYPE_REG_NGP.to_be_bytes();
+        reg.process_registration_packet(awaiting_reg2, &ngp, now_ms());
 
         let binder: std::sync::Arc<dyn crate::net::UplinkBinder> =
             std::sync::Arc::new(crate::net::SourceIpBinder);
@@ -569,7 +567,6 @@ mod tests {
         ));
 
         assert_eq!(reg.pending_reg2_conn(), None);
-        assert!(!reg.is_awaiting_reg3(awaiting_reg3));
     }
 
     /// Recovery is not just a connection-local reset: the shell's
@@ -608,22 +605,6 @@ mod tests {
             None,
             "a NAK arriving after recovery must not penalize the recovered link"
         );
-    }
-
-    #[test]
-    fn test_pending_connection_changes() {
-        let changes = PendingConnectionChanges {
-            new_ips: Some(SmallVec::from_vec(vec![IpAddr::V4(Ipv4Addr::new(
-                192, 168, 1, 100,
-            ))])),
-            new_weights: SmallVec::new(),
-            receiver_host: "test-host".to_string(),
-            receiver_port: 9090,
-        };
-
-        assert!(changes.new_ips.is_some());
-        assert_eq!(changes.receiver_host, "test-host");
-        assert_eq!(changes.receiver_port, 9090);
     }
 
     #[test]
