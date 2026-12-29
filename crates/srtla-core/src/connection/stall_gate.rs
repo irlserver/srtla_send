@@ -585,7 +585,15 @@ impl SrtlaConnection {
     #[inline]
     pub fn stall_probe_due(&mut self) -> bool {
         self.stall_probe_counter += 1;
-        if self.stall_probe_counter >= crate::config_snapshot::STALL_PROBE_ONE_IN_N {
+        // Pulled for missing ACKs and not latched: probe faster, so a link that
+        // still delivers earns its next ACK quickly (see
+        // `UNACKED_PULL_PROBE_ONE_IN_N`).
+        let one_in_n = if self.is_unacked_pulled() && !self.stall_latched() {
+            crate::config_snapshot::UNACKED_PULL_PROBE_ONE_IN_N
+        } else {
+            crate::config_snapshot::STALL_PROBE_ONE_IN_N
+        };
+        if self.stall_probe_counter >= one_in_n {
             self.stall_probe_counter = 0;
             return true;
         }
@@ -646,6 +654,49 @@ impl SrtlaConnection {
         now_ms.saturating_sub(last_received) >= self.silence_pull_window_ms(stale_ceiling_ms)
     }
 
+    /// How long after the send that left this link owing several SRTLA ACKs
+    /// it may go without one before it is pulled: its smoothed RTT plus
+    /// [`crate::config_snapshot::UNACKED_PULL_JITTER_MULT`] times its RTT jitter,
+    /// at least [`crate::config_snapshot::UNACKED_PULL_FLOOR_MS`] and at most
+    /// the effective staleness window (past that the latch decides). `None`
+    /// while the link has no RTT baseline.
+    #[inline]
+    pub fn unacked_pull_wait_ms(&self, stale_ceiling_ms: u64) -> Option<u64> {
+        use crate::config_snapshot::{UNACKED_PULL_FLOOR_MS, UNACKED_PULL_JITTER_MULT};
+        let srtt = self.get_smooth_rtt_ms();
+        if srtt <= 0.0 {
+            return None;
+        }
+        let jitter = self.rtt.rtt_masd_ms.max(0.0);
+        let wait = (srtt + UNACKED_PULL_JITTER_MULT * jitter) as u64;
+        Some(
+            wait.max(UNACKED_PULL_FLOOR_MS)
+                .min(self.effective_stall_stale_ms(stale_ceiling_ms)),
+        )
+    }
+
+    /// Missing-ACK signal (pure read): a connected link that has proven
+    /// delivery before, has been handed
+    /// [`crate::config_snapshot::UNACKED_PULL_MIN_UNPROVEN_SENDS`] payload
+    /// packets since its last proof, and has gone [`Self::unacked_pull_wait_ms`]
+    /// past the last of them without an SRTLA ACK or keepalive echo.
+    ///
+    /// [`Self::is_briefly_silent`] cannot see a link whose uplink alone is
+    /// dead: the receiver sends SRT ACKs and NAKs on every link, so it never
+    /// goes quiet. Its own SRTLA ACKs are what stop, and with them its
+    /// delivery proof. Judged against the link's own RTT, so a slow link is
+    /// not pulled for being slow.
+    #[inline]
+    pub fn is_missing_acks(&self, now_ms: u64, stale_ceiling_ms: u64) -> bool {
+        if !self.connected || self.last_ack_or_rtt_sample_ms == 0 || self.acks_owed_since_ms == 0 {
+            return false;
+        }
+        let Some(wait_ms) = self.unacked_pull_wait_ms(stale_ceiling_ms) else {
+            return false;
+        };
+        now_ms.saturating_sub(self.acks_owed_since_ms) >= wait_ms
+    }
+
     /// Drive the silence-pull flag and its rising-edge counter. Called by
     /// `apply_stall_gate` on every selection pass, BEFORE the latch update
     /// (the latch escalates from this flag).
@@ -663,14 +714,27 @@ impl SrtlaConnection {
         min_in_flight: i32,
         stale_ceiling_ms: u64,
     ) {
-        if self.is_briefly_silent(now_ms, min_in_flight, stale_ceiling_ms) {
+        let mute = self.is_briefly_silent(now_ms, min_in_flight, stale_ceiling_ms);
+        // A link that still hears the receiver but gets no SRTLA ACKs of its own
+        // is pulled the same way. That pull lasts while the ACKs stay missing
+        // and ends with the next delivery proof (which clears the count the
+        // signal reads), not with the next inbound byte: SRT ACKs keep arriving
+        // on a link whose uplink is dead.
+        let unacked = !mute && self.is_missing_acks(now_ms, stale_ceiling_ms);
+        if mute || unacked {
             if !self.silence_pulled {
                 self.silence_pulls += 1;
                 self.silence_pull_on_backlog = self.load_packets() >= min_in_flight;
+                self.silence_pull_on_acks = unacked;
+                if unacked {
+                    self.unacked_pulls += 1;
+                }
                 debug!(
                     "{}: silence pull engaged ({}: {} in flight, {} unproven sends)",
                     self.label,
-                    if self.silence_pull_on_backlog {
+                    if unacked {
+                        "no SRTLA ACKs"
+                    } else if self.silence_pull_on_backlog {
                         "in-flight backlog"
                     } else {
                         "unproven sends"
@@ -678,11 +742,21 @@ impl SrtlaConnection {
                     self.load_packets(),
                     self.unproven_sends
                 );
+            } else if mute {
+                // The link went quiet altogether: from here on the mute pull's
+                // rule (released when it speaks) applies.
+                self.silence_pull_on_acks = false;
             }
             self.silence_pulled = true;
             return;
         }
         if !self.silence_pulled {
+            return;
+        }
+        if self.silence_pull_on_acks {
+            // Not missing ACKs any more: proof arrived (or the link reset).
+            self.silence_pulled = false;
+            self.silence_pull_on_acks = false;
             return;
         }
         let window = self.silence_pull_window_ms(stale_ceiling_ms);
@@ -700,6 +774,18 @@ impl SrtlaConnection {
     #[inline(always)]
     pub fn silence_pulls(&self) -> u64 {
         self.silence_pulls
+    }
+
+    /// How many of [`Self::silence_pulls`] engaged on missing SRTLA ACKs.
+    #[inline(always)]
+    pub fn unacked_pulls(&self) -> u64 {
+        self.unacked_pulls
+    }
+
+    /// Whether the link is currently pulled for missing SRTLA ACKs.
+    #[inline(always)]
+    pub fn is_unacked_pulled(&self) -> bool {
+        self.silence_pulled && self.silence_pull_on_acks
     }
 }
 

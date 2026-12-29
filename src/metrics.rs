@@ -289,6 +289,21 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
 
     writeln!(
         out,
+        "# HELP srtla_send_link_unacked_pulls silence pulls that engaged on missing SRTLA ACKs"
+    )
+    .ok();
+    writeln!(out, "# TYPE srtla_send_link_unacked_pulls counter").ok();
+    for link in &snap.links {
+        writeln!(
+            out,
+            r#"srtla_send_link_unacked_pulls{{ip="{}"}} {}"#,
+            link.ip, link.unacked_pulls
+        )
+        .ok();
+    }
+
+    writeln!(
+        out,
         "# HELP srtla_send_link_weight operator link weight from the ips file, normalised so the \
          lowest link is 1"
     )

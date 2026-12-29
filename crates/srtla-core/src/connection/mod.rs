@@ -243,6 +243,7 @@ pub struct ConnectionTelemetry {
     pub stall_latched: bool,
     pub stall_gate_events: u64,
     pub silence_pulls: u64,
+    pub unacked_pulls: u64,
     pub sole_carrier: bool,
     pub sole_carrier_excluded: bool,
     pub sole_carrier_elections: u64,
@@ -364,6 +365,17 @@ pub struct SrtlaConnection {
     /// none. A burst only counts once its first packet has had a feedback
     /// round trip to be answered (see [`Self::unproven_sends_due`]).
     pub(crate) first_unproven_send_ms: u64,
+    /// Payload packets handed to this link since its last delivery proof, like
+    /// [`Self::unproven_sends`] but without the loss charge.
+    pub(crate) unacked_sends: u32,
+    /// Send time of the packet that brought [`Self::unacked_sends`] to
+    /// [`crate::config_snapshot::UNACKED_PULL_MIN_UNPROVEN_SENDS`]: from then on
+    /// the link owes several SRTLA ACKs (see [`Self::is_missing_acks`]). `0`
+    /// while it owes fewer; cleared with the unproven-send count.
+    #[cfg(any(test, feature = "test-internals"))]
+    pub acks_owed_since_ms: u64,
+    #[cfg(not(any(test, feature = "test-internals")))]
+    pub(crate) acks_owed_since_ms: u64,
     /// Transient per-select flag: set by `select_connection_idx` when
     /// `stall_deselect` is on and this link's stall latch is engaged while a
     /// healthier link exists. Recomputed every select call and read only by the
@@ -446,9 +458,17 @@ pub struct SrtlaConnection {
     /// rather than on unproven sends alone. Decides how long the pull waits
     /// before escalating to the latch (see [`Self::update_stall_latch`]).
     pub(crate) silence_pull_on_backlog: bool,
+    /// Whether the current silence pull engaged because the link's own SRTLA
+    /// ACKs stopped while it still received other traffic. Such a pull ends on
+    /// delivery proof, not on the next inbound byte, and probes the link at
+    /// [`crate::config_snapshot::UNACKED_PULL_PROBE_ONE_IN_N`].
+    pub(crate) silence_pull_on_acks: bool,
     /// Cumulative silence-pull engagements (rising edges). Expected to tick
     /// on routine cellular HARQ stalls; a high rate is telemetry, not alarm.
     pub(crate) silence_pulls: u64,
+    /// How many of those engaged on missing SRTLA ACKs (see
+    /// [`Self::silence_pull_on_acks`]).
+    pub(crate) unacked_pulls: u64,
     /// SRT DATA datagrams queued on this link: first sends, retransmits and
     /// duplicate probes. SRT control traffic forwarded over the link is not
     /// counted. Monotonic for the life of this connection object.
@@ -566,6 +586,8 @@ impl SrtlaConnection {
             last_ack_or_rtt_sample_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
+            unacked_sends: 0,
+            acks_owed_since_ms: 0,
             stall_gated: false,
             stall_latched_since_ms: 0,
             stall_recovery_since_ms: 0,
@@ -582,7 +604,9 @@ impl SrtlaConnection {
             sole_carrier_elections: 0,
             silence_pulled: false,
             silence_pull_on_backlog: false,
+            silence_pull_on_acks: false,
             silence_pulls: 0,
+            unacked_pulls: 0,
             data_packets_queued_total: 0,
             srtla_ack_entries_total: 0,
             delivery: Delivery::default(),
@@ -673,6 +697,7 @@ impl SrtlaConnection {
             stall_latched: self.stall_latched(),
             stall_gate_events: self.stall_gate_events,
             silence_pulls: self.silence_pulls,
+            unacked_pulls: self.unacked_pulls,
             sole_carrier: self.sole_carrier,
             sole_carrier_excluded: self.sole_carrier_excluded,
             sole_carrier_elections: self.sole_carrier_elections,
@@ -754,6 +779,12 @@ impl SrtlaConnection {
                 self.first_unproven_send_ms = send_time_ms;
             }
             self.unproven_sends = self.unproven_sends.saturating_add(1);
+            // Real sends only: the loss charge above the unproven count would
+            // otherwise make a lossy live link owe ACKs it was never due.
+            self.unacked_sends = self.unacked_sends.saturating_add(1);
+            if self.unacked_sends == crate::config_snapshot::UNACKED_PULL_MIN_UNPROVEN_SENDS {
+                self.acks_owed_since_ms = send_time_ms;
+            }
         }
         if self.batch_sender.is_full() {
             return false;
@@ -1127,6 +1158,8 @@ impl SrtlaConnection {
         self.last_ack_or_rtt_sample_ms = now_ms;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
+        self.unacked_sends = 0;
+        self.acks_owed_since_ms = 0;
     }
 
     /// Delivery proof from an SRTLA ACK packet that arrived on this link.
@@ -1334,6 +1367,8 @@ impl SrtlaConnection {
         // link; it owes no proof for them.
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
+        self.unacked_sends = 0;
+        self.acks_owed_since_ms = 0;
         self.highest_acked_seq = NO_ACK_YET;
         self.congestion.reset();
         self.batch_sender.reset();
@@ -1366,6 +1401,8 @@ impl SrtlaConnection {
         self.last_ack_or_rtt_sample_ms = 0;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
+        self.unacked_sends = 0;
+        self.acks_owed_since_ms = 0;
         self.stall_gated = false;
         self.stall_latched_since_ms = 0;
         self.stall_recovery_since_ms = 0;
@@ -1391,6 +1428,7 @@ impl SrtlaConnection {
         // engagements over the link's life.
         self.silence_pulled = false;
         self.silence_pull_on_backlog = false;
+        self.silence_pull_on_acks = false;
     }
 
     /// Mark connection for recovery (C-style), similar to setting last_rcvd = 1.

@@ -158,6 +158,32 @@ pub const SILENCE_PULL_FLOOR_MS: u64 = 250;
 /// the decision.
 pub const SILENCE_PULL_RTT_MULT: u64 = 2;
 
+/// Unproven payload sends after which a link owes its receiver ACKs: three
+/// receiver ACK intervals. The silence pull above never fires on a link whose
+/// uplink alone has failed, because `srtla_rec` sends SRT ACKs and NAKs on
+/// every link and those keep refreshing its inbound liveness. What such a link
+/// stops getting is its *own* SRTLA ACKs. Three intervals means three ACKs in a
+/// row went missing, so a live link with 10 % loss on its packets and its ACKs
+/// still almost never qualifies.
+pub const UNACKED_PULL_MIN_UNPROVEN_SENDS: u32 = 3 * RECEIVER_ACK_INTERVAL_PACKETS;
+
+/// Floor (ms) on how long after that send the last of those ACKs may be late
+/// before the link is pulled (see [`UNACKED_PULL_JITTER_MULT`]).
+pub const UNACKED_PULL_FLOOR_MS: u64 = 150;
+
+/// The wait is the link's smoothed RTT plus this many times its RTT jitter
+/// (the mean absolute difference between successive samples), at least
+/// [`UNACKED_PULL_FLOOR_MS`]. Judged on each link's own RTT, so a link that is
+/// steadily 150 ms slower than its siblings waits that much longer.
+pub const UNACKED_PULL_JITTER_MULT: f64 = 4.0;
+
+/// Duplicate-probe cadence on a link pulled for missing ACKs: one in this many
+/// routed packets. Higher than [`STALL_PROBE_ONE_IN_N`] so that a link pulled
+/// by mistake earns its next SRTLA ACK (one per ten packets received) within a
+/// fraction of a second instead of waiting for its keepalive echo. The pull
+/// lasts until then, so the extra copies cost little.
+pub const UNACKED_PULL_PROBE_ONE_IN_N: u32 = 10;
+
 /// Default per-link liveness timeout (ms): silence past this tears the link
 /// down for re-registration. Matches the classic `CONN_TIMEOUT` behavior;
 /// runtime-tunable so an operator (or belacoder, which knows the SRT latency
