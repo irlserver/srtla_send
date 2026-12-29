@@ -321,6 +321,25 @@ looks as good as before until the stall guard holds it out.
 A latched link also stays held out while the only other link pauses for a moment.
 A silence pull is the opposite: it ends when no healthy link is left.
 
+### A link that stops getting its own SRTLA ACKs is pulled
+
+`srtla_rec` sends SRT ACKs and NAKs on every link, so a link whose uplink alone
+has died keeps receiving and the silence pull (`is_briefly_silent`) never fires.
+Before, only the latch caught it, after the 1.5 s unproven-send floor, and it got
+unique payload until then (about 1.5 s and 300 to 500 packets in the simulator).
+
+- **The signal is its own ACKs** (`is_missing_acks`). After 30 real sends since
+  the last delivery proof (`UNACKED_PULL_MIN_UNPROVEN_SENDS`, three receiver ACK
+  intervals; the loss charge is not counted), the last of them has its smoothed
+  RTT plus 4x its RTT jitter, at least 150 ms, to be answered.
+- **It is the silence pull**, so it needs a healthy sibling, and the latch
+  escalates from it as before. It ends with the next delivery proof, not with
+  the next inbound byte.
+- **While it lasts the link is probed one in 10** (`UNACKED_PULL_PROBE_ONE_IN_N`),
+  so a link pulled by mistake earns an ACK within a fraction of a second.
+- **Guarded by the simulator**: `a_steadily_slower_link_is_never_held_out` and the
+  lossy-link runs fail if the wait is made much shorter.
+
 ### Reconnect pacing
 
 `ReconnectionState` in `srtla-core` paces the socket rebuilds of a timed-out link.
