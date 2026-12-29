@@ -1,0 +1,33 @@
+AGENTS.md
+  s_4c38845517e79d::t_8bacdc18f69e9c 87-88,150,241-259
+README.md
+  s_4c38845517e79d::t_d95c2e13def7c9 146
+crates/srtla-core/src/connection/mod.rs
+  s_4c38845517e79d::t_60cebcc0c1a093 930-950,957-961,963-967
+crates/srtla-core/src/connection/reconnection.rs
+  s_4c38845517e79d::t_bc252d94b126d1 1,24-37,56-57,142-151,309,311-335
+crates/srtla-core/src/registration/mod.rs
+  s_4c38845517e79d::t_362f1245bab486 194-198
+src/sender/housekeeping.rs
+  s_4c38845517e79d::t_f349f8dfeb4ff6 136-150
+src/tests/connection/recovery_limbo_tests.rs
+  s_4c38845517e79d::t_06c845fc48dda4 87-134
+tests/nat_rebind.rs
+  s_4c38845517e79d::t_71f3599715b863 1-148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "750fdeafc83677e30ac2b7fc1e5a400d36fd25cb",
+  "prompts": {},
+  "sessions": {
+    "s_4c38845517e79d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_4c38845517e79d",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}

@@ -1,0 +1,27 @@
+crates/srtla-core/src/registration.rs
+  s_3ea3d0144761c3::t_29793b9e6dc5a7 195-203
+src/sender/connections.rs
+  s_3ea3d0144761c3::t_cd3942f9c29f09 33,37-45,650-669
+src/sender/housekeeping.rs
+  s_3ea3d0144761c3::t_aa53bdc0e2c1c6 11,96
+src/sender/packet_handler.rs
+  s_3ea3d0144761c3::t_83f476e8c327e6 9,16,293-297,530
+src/tests/connection/socket_generation_tests.rs
+  s_3ea3d0144761c3::t_ae731d7207c296 13,78,171-210
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "935b210a66a71e977f32807bf81ab77fb396ced6",
+  "prompts": {},
+  "sessions": {
+    "s_3ea3d0144761c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_3ea3d0144761c3",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}

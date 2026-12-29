@@ -1,0 +1,39 @@
+AGENTS.md
+  s_80890d427157cd::t_6fca4913216014 277-297
+crates/srtla-core/src/config_snapshot.rs
+  s_80890d427157cd::t_0d2c7bb103cd11 34-35,38-43
+crates/srtla-core/src/connection/ack_nak.rs
+  s_80890d427157cd::t_bd041279d65d27 7,139-143
+crates/srtla-core/src/connection/mod.rs
+  s_80890d427157cd::t_d3783df6b8f1e8 878
+crates/srtla-core/src/connection/rtt.rs
+  s_80890d427157cd::t_974be2613591d6 235-239,241-245,252,254-255,257,557-575
+crates/srtla-core/src/connection/stall_gate.rs
+  s_80890d427157cd::t_437869e4532bb7 358-359,380,383-386,388-390,589
+crates/srtla-core/src/priority.rs
+  s_80890d427157cd::t_243cccee904e5a 214-235,484-503
+crates/srtla-core/src/selection/mod.rs
+  s_80890d427157cd::t_e9f71c2f7f8277 99-103,114,117-118,123
+src/sender/packet_handler.rs
+  s_80890d427157cd::t_bfbcd52c5644c1 426-428,435,478-484,555-556,562-563
+src/tests/selection/dead_link_sim_tests.rs
+  s_80890d427157cd::t_29fcab25cbe779 77-79,138,201,248,273,275,293,299,309,331,341-346,401,535,889-969
+src/tests/selection/stall_deselect_tests.rs
+  s_80890d427157cd::t_80e63d1a99a116 994,1051,1328,1335-1336,1339-1340,1648,1665-1666,1671-1674
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c827248fdf59015f15bf655a9040af7b8066be08",
+  "prompts": {},
+  "sessions": {
+    "s_80890d427157cd": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_80890d427157cd",
+        "model": "unknown"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
