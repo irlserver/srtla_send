@@ -43,11 +43,13 @@ use packet_handler::{
 pub use rehome::{REHOME_MIN_INTERVAL_MS, RehomeGate};
 pub use sequence::{SEQ_TRACKING_SIZE, SEQUENCE_TRACKING_MAX_AGE_MS, SequenceTracker};
 use smallvec::SmallVec;
+use srtla_core::connection::LINK_WEIGHT_MIN;
 use srtla_core::registration::SrtlaRegistrationManager;
 use status::log_connection_status;
 use tokio::net::UdpSocket;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tokio::time::{self, Duration, Instant};
 use tracing::{debug, info, warn};
 // `ConnIo` is constructed only by tests (production builds it inside
@@ -64,17 +66,19 @@ pub(crate) use uplink_recv::process_uplink_packet;
 
 use crate::config::DynamicConfig;
 pub use crate::net::ReceiverResolver;
-#[cfg(unix)]
-use crate::net::ResolveFuture;
 // Scripted resolver seam for tests that drive the re-home trigger policy.
 #[cfg(any(test, feature = "test-internals"))]
 pub use crate::net::StubResolver;
-use crate::net::resolve_remote_all;
+use crate::net::{ResolveFuture, resolve_remote_all};
 use crate::stats::SharedStats;
 
 pub const HOUSEKEEPING_INTERVAL_MS: u64 = 1000;
 const STATUS_LOG_INTERVAL_MS: u64 = 30_000;
 
+/// Run the sender with its uplink IPs read from `ips_file`. On unix, SIGHUP
+/// rereads the file and applies the difference without restarting.
+///
+/// Same as [`run_sender_with_uplink_reload`] without an uplink channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sender_with_config(
     local_srt_port: u16,
@@ -87,6 +91,53 @@ pub async fn run_sender_with_config(
     critical_window: srtla_core::priority::CriticalWindow,
     subscription_hub: crate::subscriptions::SubscriptionHub,
     binder: std::sync::Arc<dyn crate::net::UplinkBinder>,
+) -> Result<()> {
+    run_sender_with_uplink_reload(
+        local_srt_port,
+        listen_addr,
+        receiver_host,
+        receiver_port,
+        ips_file,
+        config,
+        shared_stats,
+        critical_window,
+        subscription_hub,
+        binder,
+        None,
+    )
+    .await
+}
+
+/// Run the sender, taking live uplink changes from `uplinks` as well as from
+/// SIGHUP.
+///
+/// This is the entry point for a host that runs the sender inside its own
+/// process (a mobile or desktop app), where a signal would reach the whole app
+/// and a file is awkward. It works the same on every platform.
+///
+/// - At startup, a non-empty list already in the channel is the initial uplink
+///   set and `ips_file` is not read. An empty list falls back to `ips_file`.
+/// - Each later value sent on the channel replaces the uplink set in place,
+///   like a SIGHUP reload: new IPs get an uplink, missing ones are torn down,
+///   and the ones that stay keep their sockets. The SRTLA group and the SRT
+///   session survive. Every uplink from the channel has weight 1.
+/// - An empty list is refused and the current uplinks stay, like an ips file
+///   without a valid IP.
+/// - Dropping the [`watch::Sender`] stops the live updates; the sender keeps
+///   running on the uplinks it has.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sender_with_uplink_reload(
+    local_srt_port: u16,
+    listen_addr: IpAddr,
+    receiver_host: &str,
+    receiver_port: u16,
+    ips_file: &str,
+    config: DynamicConfig,
+    shared_stats: SharedStats,
+    critical_window: srtla_core::priority::CriticalWindow,
+    subscription_hub: crate::subscriptions::SubscriptionHub,
+    binder: std::sync::Arc<dyn crate::net::UplinkBinder>,
+    mut uplinks: Option<watch::Receiver<Vec<IpAddr>>>,
 ) -> Result<()> {
     info!(
         "starting srtla_send: local_srt_port={}, receiver={}:{}, ips_file={}, mode={}",
@@ -126,7 +177,17 @@ pub async fn run_sender_with_config(
         );
     }
 
-    let (ips, weights) = read_weighted_ip_list(ips_file)?;
+    let from_channel = uplinks
+        .as_mut()
+        .map(|rx| rx.borrow_and_update().clone())
+        .filter(|ips| !ips.is_empty());
+    let (ips, weights) = match from_channel {
+        Some(ips) => {
+            let weights = std::iter::repeat_n(LINK_WEIGHT_MIN, ips.len()).collect();
+            (SmallVec::from_vec(ips), weights)
+        }
+        None => read_weighted_ip_list(ips_file)?,
+    };
     debug!("uplink IPs loaded: {}", describe_weights(&ips, &weights));
     if ips.is_empty() {
         return Err(anyhow!("no IPs in list: {}", ips_file));
@@ -195,7 +256,6 @@ pub async fn run_sender_with_config(
 
     // An IP list that waits for its receiver lookup. The lookup runs beside the
     // event loop, because one that hangs would stop the stream.
-    #[cfg(unix)]
     let mut pending_reload: Option<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>, ResolveFuture)> = None;
 
     // SIGTERM/SIGINT drive a graceful `Ok(())` return so the process exits 0
@@ -227,8 +287,8 @@ pub async fn run_sender_with_config(
         }
     }
 
-    // Use a macro to avoid duplicating the event loop for Unix/non-Unix
-    // The only difference is SIGHUP handling on Unix
+    // Use a macro to avoid duplicating the event loop for Unix/non-Unix.
+    // The only difference is the signal handling on Unix.
     macro_rules! event_loop {
         ($($sighup_branch:tt)*) => {
             loop {
@@ -396,6 +456,50 @@ pub async fn run_sender_with_config(
                         );
                     }
                     $($sighup_branch)*
+                    update = next_uplink_list(&mut uplinks) => {
+                        let Some(ips) = update else {
+                            info!("uplink channel closed; keeping current uplinks");
+                            continue;
+                        };
+                        if ips.is_empty() {
+                            warn!("refusing empty uplink list; keeping current connections");
+                            continue;
+                        }
+                        info!("received uplink list with {} IPs", ips.len());
+                        let weights = std::iter::repeat_n(LINK_WEIGHT_MIN, ips.len()).collect();
+                        let ips = SmallVec::from_vec(ips);
+                        let lookup = reload_lookup(
+                            &connections,
+                            &conn_io,
+                            &ips,
+                            receiver_host,
+                            receiver_port,
+                            &crate::net::DnsResolver,
+                        );
+                        // A newer list replaces one that still waits.
+                        pending_reload = Some((ips, weights, lookup));
+                    }
+                    fresh = async { pending_reload.as_mut().unwrap().2.as_mut().await },
+                        if pending_reload.is_some() =>
+                    {
+                        let (ips, weights, _) = pending_reload.take().unwrap();
+                        info!("applying uplink IPs: {}", describe_weights(&ips, &weights));
+                        apply_connection_changes(
+                            &mut connections,
+                            &mut conn_io,
+                            &ips,
+                            &weights,
+                            receiver_host,
+                            receiver_port,
+                            &mut last_selected_idx,
+                            &mut seq_tracker,
+                            &binder,
+                            &fresh.unwrap_or_default(),
+                            &mut reg,
+                        );
+                        info!("connection changes applied successfully");
+                        sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
+                    }
                     _ = &mut batch_flush_sleep, if batch_flush_armed => {
                         batch_flush_armed = false;
                         let now = srtla_core::utils::now_ms();
@@ -442,27 +546,6 @@ pub async fn run_sender_with_config(
                 }
             }
         }
-        fresh = async { pending_reload.as_mut().unwrap().2.as_mut().await },
-            if pending_reload.is_some() =>
-        {
-            let (ips, weights, _) = pending_reload.take().unwrap();
-            info!("applying uplink IPs: {}", describe_weights(&ips, &weights));
-            apply_connection_changes(
-                &mut connections,
-                &mut conn_io,
-                &ips,
-                &weights,
-                receiver_host,
-                receiver_port,
-                &mut last_selected_idx,
-                &mut seq_tracker,
-                &binder,
-                &fresh.unwrap_or_default(),
-                &mut reg,
-            );
-            info!("connection changes applied successfully");
-            sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
-        }
         _ = sigterm.recv() => {
             info!("received SIGTERM - shutting down");
             return Ok(());
@@ -475,6 +558,24 @@ pub async fn run_sender_with_config(
 
     #[cfg(not(unix))]
     event_loop! {}
+}
+
+/// The next uplink list from the host. `None` once the host drops its end of
+/// the channel, after which this future never resolves again; without a channel
+/// it never resolves at all.
+async fn next_uplink_list(
+    uplinks: &mut Option<watch::Receiver<Vec<IpAddr>>>,
+) -> Option<Vec<IpAddr>> {
+    let Some(rx) = uplinks.as_mut() else {
+        return std::future::pending().await;
+    };
+    match rx.changed().await {
+        Ok(()) => Some(rx.borrow_and_update().clone()),
+        Err(_) => {
+            *uplinks = None;
+            None
+        }
+    }
 }
 
 pub fn read_ip_list(path: &str) -> Result<SmallVec<IpAddr, 4>> {

@@ -12,3 +12,6 @@ pub mod integration_tests;
 
 #[cfg(test)]
 pub mod sender_tests;
+
+#[cfg(test)]
+pub mod uplink_reload_tests;
