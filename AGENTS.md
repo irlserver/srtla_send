@@ -23,7 +23,7 @@ SRTLA Sender is a Rust implementation of the SRTLA bonding sender. SRTLA is a SR
 - Burst NAK penalty for connections experiencing packet loss bursts
 - Keepalives with RTT measurement and time-based window recovery
 - Dynamic path selection: score = window / (in_flight + 1), times the optional link weight. Enhanced mode also bounds each link by what it delivers
-- Live IP list reload via SIGHUP (Unix)
+- Live IP list reload via SIGHUP (Unix), or via a watch channel for in-process hosts (every platform)
 - Runtime configuration via stdin (no restart required)
 
 ### Tech Stack
@@ -69,7 +69,7 @@ src/                     root crate srtla_send: the I/O shell and the binary
     socket.rs            uplink socket creation, egress binders, receiver DNS resolution
     apple.rs             egress binding for Apple platforms
   sender/                the event loop and everything it drives
-    mod.rs               run_sender_with_config, the main select! loop
+    mod.rs               run_sender_with_config / run_sender_with_uplink_reload, the main select! loop
     packet_handler.rs    local SRT ingress, ACK/NAK handling, batch flushing
     uplink.rs            per-uplink reader tasks, ConnIo
     uplink_recv.rs       inbound uplink packet processing

@@ -23,7 +23,7 @@ This Rust implementation builds upon several open source projects and ideas:
 - SRT ACK and NAK handling (with correct NAK attribution to sending uplink)
 - Dynamic path selection with automatic load distribution across all connections
 - Keepalives with RTT measurement and time-based window recovery
-- Live IP list reload on Unix via SIGHUP
+- Live IP list reload on Unix via SIGHUP, and on every platform through an in-process channel for embedding hosts
 - Runtime configuration via stdin or Unix socket (no restart required)
 
 ### Scheduling Modes
@@ -293,6 +293,16 @@ kill -HUP <pid_of_srtla_send>
 ```
 
 On Windows this arm is disabled; restart the process after editing the IP list.
+
+### In-process reload (library hosts)
+
+An app that runs the sender inside its own process (Android, iOS, macOS, Linux or Windows) cannot use SIGHUP, which would reach the whole app. It calls `sender::run_sender_with_uplink_reload` with a `tokio::sync::watch::Receiver<Vec<IpAddr>>` instead. A non-empty list in the channel at startup is the initial uplink set. Each later `send` replaces the uplinks in place, the same way a SIGHUP reload does: the SRTLA group and the SRT session stay up, and only the added or removed uplinks change. An empty list is refused. `run_sender_with_config` is the same call without a channel.
+
+```rust
+let (uplinks_tx, uplinks_rx) = tokio::sync::watch::channel(vec![wifi_ip, cell_ip]);
+// spawn run_sender_with_uplink_reload(..., binder, Some(uplinks_rx))
+uplinks_tx.send(vec![cell_ip])?; // wifi dropped, stream keeps running
+```
 
 ## How It Works
 
