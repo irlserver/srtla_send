@@ -593,6 +593,84 @@ mod tests {
         assert_eq!(conn.last_ack_or_rtt_sample_ms, 0);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_link_is_judged_to_deliver_nothing_by_its_data_not_its_keepalives() {
+        let mut conn = create_test_connection().await;
+        let start = now_ms();
+        let send = |conn: &mut SrtlaConnection, seq: u32, at: u64| {
+            let mut pkt = vec![0u8; 1316];
+            pkt[..4].copy_from_slice(&seq.to_be_bytes());
+            conn.queue_data_packet(&pkt, Some(seq), at);
+            conn.take_batch(at);
+        };
+        let echo = |conn: &mut SrtlaConnection, at: u64| {
+            let ka = conn.keepalive_packet(at);
+            conn.handle_keepalive_echo(&ka, at + 30);
+        };
+
+        // A link never given work is healthy however long it stays idle.
+        for s in 1..=10 {
+            echo(&mut conn, start + s * 1_000);
+        }
+        assert!(!conn.delivers_nothing(start + 11_000));
+
+        // Fewer packets than two receiver ACK intervals may all be live.
+        let t = start + 11_000;
+        for seq in 0..19 {
+            send(&mut conn, seq, t);
+        }
+        echo(&mut conn, t + 1_000);
+        assert!(!conn.delivers_nothing(t + 10_000));
+
+        // One more, and all of them get 2 s from then: the nineteen before the
+        // pause may have arrived without filling an ACK interval. Keepalive
+        // echoes in between do not count as delivery.
+        send(&mut conn, 19, t + 10_000);
+        let t = t + 10_000;
+        assert!(!conn.delivers_nothing(t + 1_999));
+        assert!(conn.delivers_nothing(t + 2_000));
+        echo(&mut conn, t + 2_000);
+        assert!(conn.delivers_nothing(t + 2_100));
+
+        // The first SRTLA ACK on the link clears it.
+        conn.note_srtla_ack_arrival(&[7], t + 2_200);
+        assert!(!conn.delivers_nothing(t + 2_200));
+        assert!(!conn.delivers_nothing(t + 60_000));
+
+        // Packets sent before registration say nothing about the link.
+        for seq in 100..130 {
+            send(&mut conn, seq, t + 60_000);
+        }
+        assert!(conn.delivers_nothing(t + 63_000));
+        conn.clear_pre_registration_state(t + 63_000);
+        assert!(!conn.delivers_nothing(t + 63_000));
+    }
+
+    #[test]
+    fn a_full_queue_does_not_use_up_a_re_test() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(create_test_connection());
+        let t = now_ms();
+        conn.stall_gated = true;
+        let mut pkt = [0u8; 188];
+        pkt[..4].copy_from_slice(&7u32.to_be_bytes());
+        for seq in 0..20 {
+            conn.queue_data_packet(&pkt, Some(seq), t);
+            conn.flush_batch(t, |b| Ok::<_, ()>(b.len())).unwrap();
+        }
+        let t = t + 3_000;
+        assert!(conn.delivers_nothing(t));
+        // The kernel takes nothing, so the queue fills up.
+        for seq in 100..2_000 {
+            conn.queue_data_packet(&pkt, Some(seq), t);
+        }
+        for _ in 0..20 {
+            assert_eq!(conn.maybe_queue_probe_packet(&pkt, 7, t), None);
+        }
+        conn.flush_batch(t, |b| Ok::<_, ()>(b.len())).unwrap();
+        assert!(conn.maybe_queue_probe_packet(&pkt, 7, t).is_some());
+    }
+
     #[test]
     fn test_same_millisecond_keepalive_echo_is_delivery_proof() {
         // On a sub-millisecond path (LAN, veth) the echo returns inside the

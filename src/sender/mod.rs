@@ -427,7 +427,11 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
                         // for selection to consume, and surface via stats.
                         let housekeeping_snap = config.snapshot();
                         let classification = weak_link_filter
-                            .classify(&connections, housekeeping_snap.negotiated_latency_ms);
+                            .classify(
+                                &connections,
+                                housekeeping_snap.negotiated_latency_ms,
+                                tick_now_ms,
+                            );
                         let link_cc_snapshots = link_cc_controller
                             .tick_all(&connections, tick_now_ms);
                         for conn in connections.iter_mut() {

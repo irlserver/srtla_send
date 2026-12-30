@@ -63,6 +63,30 @@ pub const STALL_UNPROVEN_FEEDBACK_RTT_MULT: u64 = 2;
 /// measured round trip.
 pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100;
 
+/// Packets a link must have sent since its last SRTLA ACK before it can be
+/// judged to deliver nothing (see `SrtlaConnection::delivers_nothing`).
+///
+/// Twice the receiver's ACK interval. A link that sent fewer may be live and
+/// simply not have filled one ACK interval yet, so an idle or barely used link
+/// is never judged by this.
+pub const NO_DELIVERY_MIN_SENDS: u32 = 2 * RECEIVER_ACK_INTERVAL_PACKETS;
+
+/// Least time (ms) since the link had sent that many before it is judged to
+/// deliver nothing. Keepalive echoes do not count against it: a path can
+/// echo keepalives and lose every data packet.
+pub const NO_DELIVERY_MIN_MS: u64 = 2_000;
+
+/// Multiple of the smoothed RTT the same wait is stretched to on a slow path,
+/// so a link with a long round trip has time to answer first.
+pub const NO_DELIVERY_RTT_MULT: u64 = 2;
+
+/// Time (ms) between re-tests of a link that delivers nothing. A re-test is
+/// one receiver ACK interval of duplicate probes in a row, so a path that
+/// works again earns an SRTLA ACK within a round trip of the re-test. The
+/// regular one-in-[`STALL_PROBE_ONE_IN_N`] cadence would need a thousand
+/// packets of stream for the same ten arrivals.
+pub const NO_DELIVERY_RETEST_MS: u64 = 5_000;
+
 /// Ceiling (ms) on the delivery-proof staleness window under
 /// `stall_deselect`. The effective window is RTT-adaptive —
 /// `clamp(STALL_STALE_RTT_MULT x smoothed RTT, STALL_STALE_FLOOR_MS, this)` —

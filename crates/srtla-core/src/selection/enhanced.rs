@@ -125,7 +125,10 @@ fn elect_sole_carrier(
     }
 
     let candidate = |c: &SrtlaConnection| {
-        !c.is_timed_out(current_time_ms) && c.is_schedulable() && !c.stall_gated
+        !c.is_timed_out(current_time_ms)
+            && c.is_schedulable()
+            && !c.stall_gated
+            && !c.delivers_nothing(current_time_ms)
     };
 
     let mut incumbent: Option<usize> = None;
@@ -283,6 +286,7 @@ pub fn select_connection(
             && !c.weak
             && !c.loss_degraded
             && !c.stall_gated
+            && !c.delivers_nothing(current_time_ms)
         {
             any_quality_ok = true;
             if !any_unconstrained && !c.is_over_in_flight_cap() {
@@ -307,6 +311,15 @@ pub fn select_connection(
     // trickle so it can earn back the throughput share that clears the verdict.
     let first_choice_has_room =
         sole_carrier.map_or(any_unconstrained, |i| !conns[i].is_over_in_flight_cap());
+    // A link that was given data and delivered none takes no payload, not even
+    // the overflow, while another link can carry: nothing sent on it arrives.
+    // It still gets duplicate probes, and the ACK for one brings it back.
+    let any_delivering = conns.iter().any(|c| {
+        !c.is_timed_out(current_time_ms)
+            && c.is_schedulable()
+            && !c.stall_gated
+            && !c.delivers_nothing(current_time_ms)
+    });
     let mut best_idx: Option<usize> = None;
     let mut best_score: f64 = -1.0;
     let mut current_score: Option<f64> = None;
@@ -317,8 +330,9 @@ pub fn select_connection(
             Some(carrier) => i != carrier,
             None => any_quality_ok && c.is_late_for_exclusion(),
         };
-        let excluded =
-            schedulable && second_choice && (first_choice_has_room || c.is_over_in_flight_cap());
+        let excluded = schedulable
+            && ((second_choice && (first_choice_has_room || c.is_over_in_flight_cap()))
+                || (any_delivering && c.delivers_nothing(current_time_ms)));
         c.set_quality_excluded(excluded, current_time_ms, HELD_OUT_REJOIN_RAMP_MS);
 
         if !schedulable || excluded {
