@@ -453,6 +453,7 @@ fn weak_reason_str(reason: WeakReason) -> &'static str {
         WeakReason::QueueBuilding => "queue_building",
         WeakReason::NoTraffic => "no_traffic",
         WeakReason::LowShare => "low_share",
+        WeakReason::NoDelivery => "no_delivery",
         WeakReason::Bypassed => "bypassed",
     }
 }

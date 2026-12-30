@@ -4,6 +4,7 @@ mod bitrate;
 mod congestion;
 mod delivery;
 mod incoming;
+mod queue_delay;
 mod reconnection;
 mod rtt;
 mod stall_gate;
@@ -192,6 +193,10 @@ const IN_FLIGHT_CAP_MIN_RTT_MS: f64 = 25.0;
 /// the burst onto a link that comes back.
 pub const IN_FLIGHT_CAP_MIN_PACKETS: i32 = 16;
 
+/// Sequences whose batch-queue wait a link remembers, as many as it tracks on
+/// its path.
+pub(crate) const FLUSH_WAIT_SLOTS: usize = ON_PATH_MAX;
+
 /// One outstanding duplicate probe.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeRecord {
@@ -315,6 +320,10 @@ pub struct SrtlaConnection {
     pub probe_log: FxHashMap<i32, ProbeRecord>,
     #[cfg(not(feature = "test-internals"))]
     pub(crate) probe_log: FxHashMap<i32, ProbeRecord>,
+    /// How long each recently sent sequence waited in the batch queue before
+    /// it went on the wire, by `seq % FLUSH_WAIT_SLOTS`. See
+    /// [`Self::flush_wait_ms`].
+    pub(crate) flush_waits: Box<[(i32, u16)]>,
     /// Enhanced mode first-send NAKs that wait for this link's SRTLA ACKs to
     /// say whether the packet was lost or only reordered across links. They
     /// leave in-flight accounting at the NAK and are charged to the congestion
@@ -365,6 +374,19 @@ pub struct SrtlaConnection {
     /// none. A burst only counts once its first packet has had a feedback
     /// round trip to be answered (see [`Self::unproven_sends_due`]).
     pub(crate) first_unproven_send_ms: u64,
+    /// Data packets, resends and probes included, this link has sent since an
+    /// SRTLA ACK last arrived on it. Unlike [`Self::unproven_sends`], keepalive
+    /// echoes do not reset it, so it sees a path that answers keepalives and
+    /// loses all data (see [`Self::delivers_nothing`]).
+    pub(crate) undelivered_sends: u32,
+    /// When that count reached
+    /// [`crate::config_snapshot::NO_DELIVERY_MIN_SENDS`], `0` before.
+    pub(crate) undelivered_since_ms: u64,
+    /// Probes left in the current re-test of a link that delivers nothing,
+    /// and when the next re-test may start (see
+    /// [`crate::config_snapshot::NO_DELIVERY_RETEST_MS`]).
+    pub(crate) retest_probes_left: u32,
+    pub(crate) next_retest_ms: u64,
     /// Payload packets handed to this link since its last delivery proof, like
     /// [`Self::unproven_sends`] but without the loss charge.
     pub(crate) unacked_sends: u32,
@@ -579,6 +601,7 @@ impl SrtlaConnection {
             in_flight_packets: 0,
             packet_log: FxHashMap::with_capacity_and_hasher(PKT_LOG_SIZE, Default::default()),
             probe_log: FxHashMap::default(),
+            flush_waits: vec![(NO_ACK_YET, 0); FLUSH_WAIT_SLOTS].into_boxed_slice(),
             pending_naks: FxHashMap::default(),
             highest_acked_seq: NO_ACK_YET,
             last_received: None,
@@ -586,6 +609,10 @@ impl SrtlaConnection {
             last_ack_or_rtt_sample_ms: 0,
             unproven_sends: 0,
             first_unproven_send_ms: 0,
+            undelivered_sends: 0,
+            undelivered_since_ms: 0,
+            retest_probes_left: 0,
+            next_retest_ms: 0,
             unacked_sends: 0,
             acks_owed_since_ms: 0,
             stall_gated: false,
@@ -850,7 +877,8 @@ impl SrtlaConnection {
     }
 
     /// Queue a duplicate probe on this link if it is currently held out of the
-    /// payload rotation and its 1-in-N probe cadence is due.
+    /// payload rotation and a probe is due: one in N packets, or on a link that
+    /// delivers nothing, the next packet of a re-test burst.
     ///
     /// Returns `Some(needs_flush)` when a probe was queued, or `None` when
     /// skipped. Marks the copy with the SRT retransmit flag (`R` bit) so an
@@ -861,15 +889,44 @@ impl SrtlaConnection {
         seq: u32,
         send_time_ms: u64,
     ) -> Option<bool> {
-        if !(self.stall_gated || self.quality_excluded) || !self.connected {
+        // A full queue takes no probe, so it must not use one up either.
+        if !(self.stall_gated || self.quality_excluded)
+            || !self.connected
+            || self.batch_sender.is_full()
+        {
             return None;
         }
-        if !self.stall_probe_due() {
+        let due = if self.delivers_nothing(send_time_ms) {
+            self.retest_probe_due(send_time_ms)
+        } else {
+            self.stall_probe_due()
+        };
+        if !due {
             return None;
         }
         let mut probe: SmallVec<u8, 1500> = SmallVec::from_slice_copy(pkt);
         SrtData::set_retransmit(&mut probe);
         Some(self.queue_probe_packet(&probe, seq, send_time_ms))
+    }
+
+    /// Whether the next probe of a re-test is due on a link that delivers
+    /// nothing. A re-test is [`RECEIVER_ACK_INTERVAL_PACKETS`] probes in a row,
+    /// at most one per [`NO_DELIVERY_RETEST_MS`], so a working path fills a
+    /// receiver ACK interval with it.
+    ///
+    /// [`RECEIVER_ACK_INTERVAL_PACKETS`]: crate::config_snapshot::RECEIVER_ACK_INTERVAL_PACKETS
+    /// [`NO_DELIVERY_RETEST_MS`]: crate::config_snapshot::NO_DELIVERY_RETEST_MS
+    fn retest_probe_due(&mut self, now_ms: u64) -> bool {
+        use crate::config_snapshot::{NO_DELIVERY_RETEST_MS, RECEIVER_ACK_INTERVAL_PACKETS};
+        if self.retest_probes_left == 0 && now_ms >= self.next_retest_ms {
+            self.retest_probes_left = RECEIVER_ACK_INTERVAL_PACKETS;
+            self.next_retest_ms = now_ms.saturating_add(NO_DELIVERY_RETEST_MS);
+        }
+        if self.retest_probes_left == 0 {
+            return false;
+        }
+        self.retest_probes_left -= 1;
+        true
     }
 
     /// Whether the event loop should keep the 15 ms batch/NAK flush timer armed.
@@ -924,12 +981,27 @@ impl SrtlaConnection {
                 // Probes are queued without a sequence, but they fill the path too.
                 if let Some(seq) = SrtData::sequence_number(data) {
                     self.delivery.on_send(seq, now);
+                    self.undelivered_sends = self.undelivered_sends.saturating_add(1);
+                    if self.undelivered_sends == crate::config_snapshot::NO_DELIVERY_MIN_SENDS {
+                        self.undelivered_since_ms = now;
+                    }
+                    let wait = u16::try_from(now.saturating_sub(send_time_ms)).unwrap_or(u16::MAX);
+                    self.flush_waits[seq as usize % FLUSH_WAIT_SLOTS] = (seq as i32, wait);
                 }
             }
             queue.finish_flush(sent, now);
         }
         self.batch_sender = queue;
         result.map(|_| ())
+    }
+
+    /// How long `seq` waited in this link's batch queue before it was sent.
+    /// `None` once a sequence [`FLUSH_WAIT_SLOTS`] later took its place.
+    pub fn flush_wait_ms(&self, seq: i32) -> Option<u64> {
+        match self.flush_waits[seq as u32 as usize % FLUSH_WAIT_SLOTS] {
+            (s, wait) if s == seq => Some(u64::from(wait)),
+            _ => None,
+        }
     }
 
     fn register_sent_payload(&mut self, data: &[u8], seq: i32, send_time_ms: u64) {
@@ -1277,8 +1349,47 @@ impl SrtlaConnection {
             .srtla_ack_entries_total
             .saturating_add(seqs.len() as u64);
         self.last_srtla_ack_ms = now_ms;
+        self.clear_no_delivery();
         self.delivery.on_ack(seqs, now_ms);
         self.note_delivery_proof(now_ms);
+    }
+
+    /// Forget what [`Self::delivers_nothing`] judges by, and any re-test.
+    fn clear_no_delivery(&mut self) {
+        self.undelivered_sends = 0;
+        self.undelivered_since_ms = 0;
+        self.retest_probes_left = 0;
+        self.next_retest_ms = 0;
+    }
+
+    /// Whether this link was given data and none of it arrived: it sent at
+    /// least [`NO_DELIVERY_MIN_SENDS`] packets since its last SRTLA ACK, and
+    /// since it had sent that many it has had [`NO_DELIVERY_MIN_MS`], or
+    /// [`NO_DELIVERY_RTT_MULT`] round trips on a slow path, to be answered. The
+    /// wait does not start with the first of them: the receiver owes no ACK for
+    /// a few packets before a pause, and the burst after it needs its own time.
+    ///
+    /// The receiver answers every ten packets that arrive on a link with an
+    /// SRTLA ACK on that link, so a path that delivers even a part of what it
+    /// gets clears this. Keepalive echoes do not: a path can echo them and lose
+    /// every data packet. A link that was never given work is never judged by
+    /// this, and the first SRTLA ACK on the link, for a probe as well, clears it.
+    ///
+    /// [`NO_DELIVERY_MIN_SENDS`]: crate::config_snapshot::NO_DELIVERY_MIN_SENDS
+    /// [`NO_DELIVERY_MIN_MS`]: crate::config_snapshot::NO_DELIVERY_MIN_MS
+    /// [`NO_DELIVERY_RTT_MULT`]: crate::config_snapshot::NO_DELIVERY_RTT_MULT
+    #[inline]
+    pub fn delivers_nothing(&self, now_ms: u64) -> bool {
+        use crate::config_snapshot::{
+            NO_DELIVERY_MIN_MS, NO_DELIVERY_MIN_SENDS, NO_DELIVERY_RTT_MULT,
+        };
+        if !self.connected || self.undelivered_sends < NO_DELIVERY_MIN_SENDS {
+            return false;
+        }
+        let wait_ms = ((self.get_smooth_rtt_ms().max(0.0) as u64)
+            .saturating_mul(NO_DELIVERY_RTT_MULT))
+        .max(NO_DELIVERY_MIN_MS);
+        now_ms.saturating_sub(self.undelivered_since_ms) >= wait_ms
     }
 
     /// SRT DATA datagrams queued on this link over this connection's life.
@@ -1367,6 +1478,7 @@ impl SrtlaConnection {
         // link; it owes no proof for them.
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
+        self.clear_no_delivery();
         self.unacked_sends = 0;
         self.acks_owed_since_ms = 0;
         self.highest_acked_seq = NO_ACK_YET;
@@ -1401,6 +1513,7 @@ impl SrtlaConnection {
         self.last_ack_or_rtt_sample_ms = 0;
         self.unproven_sends = 0;
         self.first_unproven_send_ms = 0;
+        self.clear_no_delivery();
         self.unacked_sends = 0;
         self.acks_owed_since_ms = 0;
         self.stall_gated = false;
