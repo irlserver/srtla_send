@@ -113,7 +113,8 @@ impl SrtlaConnection {
 
         // Update RTT estimate if we found the acked packet *and* it was ours.
         if owns_acked_seq && let Some(sent_ms) = ack_send_time_ms {
-            self.rtt.record_round_trip(sent_ms, now_ms);
+            let wait = self.flush_wait_ms(ack);
+            self.rtt.record_data_round_trip(sent_ms, now_ms, wait);
         }
     }
 
@@ -211,7 +212,8 @@ impl SrtlaConnection {
             self.note_delivery_proof(now_ms);
             // A sequence probed twice on this link has no unambiguous send time.
             if !probe.ambiguous {
-                self.rtt.record_round_trip(probe.sent_ms, now_ms);
+                let wait = self.flush_wait_ms(seq);
+                self.rtt.record_data_round_trip(probe.sent_ms, now_ms, wait);
             }
             return true;
         }
@@ -230,7 +232,9 @@ impl SrtlaConnection {
             if self.packet_log.remove(&seq).is_some() {
                 self.in_flight_packets = self.packet_log.len() as i32;
             } else {
-                self.rtt.record_round_trip(pending.sent_ms, now_ms);
+                let wait = self.flush_wait_ms(seq);
+                self.rtt
+                    .record_data_round_trip(pending.sent_ms, now_ms, wait);
             }
             // The packet left in-flight accounting at the NAK, so the window
             // does not grow for it.
@@ -253,7 +257,8 @@ impl SrtlaConnection {
             // back on it. Dropping the send timestamp here used to throw that
             // sample away. A same-link resend has no unambiguous send time.
             if let Some(sent_ms) = sent_ms {
-                self.rtt.record_round_trip(sent_ms, now_ms);
+                let wait = self.flush_wait_ms(seq);
+                self.rtt.record_data_round_trip(sent_ms, now_ms, wait);
             }
 
             if classic_mode {
