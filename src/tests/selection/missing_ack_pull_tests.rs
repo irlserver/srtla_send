@@ -152,7 +152,7 @@ mod tests {
         make_unacked(&mut conns[2], now, 40, now - 500);
         conns[2].last_ack_or_rtt_sample_ms = 0;
         assert!(!conns[2].is_missing_acks(now, STALL_ACK_STALE_MS));
-        // Fewer than three ACK intervals owed.
+        // Fewer than four ACK intervals owed.
         make_unacked(&mut conns[1], now, 40, now - 500);
         conns[1].acks_owed_since_ms = 0;
         assert!(!conns[1].is_missing_acks(now, STALL_ACK_STALE_MS));

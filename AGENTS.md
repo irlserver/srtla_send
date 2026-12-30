@@ -328,10 +328,11 @@ has died keeps receiving and the silence pull (`is_briefly_silent`) never fires.
 Before, only the latch caught it, after the 1.5 s unproven-send floor, and it got
 unique payload until then (about 1.5 s and 300 to 500 packets in the simulator).
 
-- **The signal is its own ACKs** (`is_missing_acks`). After 30 real sends since
-  the last delivery proof (`UNACKED_PULL_MIN_UNPROVEN_SENDS`, three receiver ACK
-  intervals; the loss charge is not counted), the last of them has its smoothed
-  RTT plus 4x its RTT jitter, at least 150 ms, to be answered.
+- **The signal is its own ACKs** (`is_missing_acks`). After 40 real sends since
+  the last delivery proof (`UNACKED_PULL_MIN_UNPROVEN_SENDS`, four receiver ACK
+  intervals, so at least three of its ACKs in a row are missing; the loss charge
+  is not counted), the last of them has its smoothed RTT plus 4x its RTT
+  jitter, at least 150 ms, to be answered.
 - **It is the silence pull**, so it needs a healthy sibling, and the latch
   escalates from it as before. It ends with the next delivery proof, not with
   the next inbound byte.
