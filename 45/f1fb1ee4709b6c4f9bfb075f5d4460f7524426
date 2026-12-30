@@ -1,0 +1,29 @@
+crates/srtla-core/src/config_snapshot.rs
+  s_de001c13429b7f::t_6cc1f7de4a2cb0 74-75
+crates/srtla-core/src/connection/mod.rs
+  s_de001c13429b7f::t_da81af8c55d200 381-383,593,861-865,954-956,1319-1325,1327,1334-1337,1359,1448,1481
+crates/srtla-core/src/selection/classifier.rs
+  s_de001c13429b7f::t_1d51a96a879391 642
+crates/srtla-core/src/test_helpers.rs
+  s_de001c13429b7f::t_49d3278291fd56 47
+src/tests/connection/connection_tests.rs
+  s_de001c13429b7f::t_68c16db622e82e 625-627,629,639-671
+src/tests/selection/dead_link_sim_tests.rs
+  s_de001c13429b7f::t_0898ae47d8ba96 1658
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "45f1fb1ee4709b6c4f9bfb075f5d4460f7524426",
+  "prompts": {},
+  "sessions": {
+    "s_de001c13429b7f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "130333cf-6d5d-4f8e-8943-66ac28e53582",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
