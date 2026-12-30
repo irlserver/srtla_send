@@ -43,7 +43,7 @@ use packet_handler::{
 pub use rehome::{REHOME_MIN_INTERVAL_MS, RehomeGate};
 pub use sequence::{SEQ_TRACKING_SIZE, SEQUENCE_TRACKING_MAX_AGE_MS, SequenceTracker};
 use smallvec::SmallVec;
-use srtla_core::connection::LINK_WEIGHT_MIN;
+use srtla_core::connection::{LINK_WEIGHT_MIN, normalise_link_weights};
 use srtla_core::registration::SrtlaRegistrationManager;
 use status::log_connection_status;
 use tokio::net::UdpSocket;
@@ -103,9 +103,37 @@ pub async fn run_sender_with_config(
         critical_window,
         subscription_hub,
         binder,
-        None,
+        None::<watch::Receiver<Vec<IpAddr>>>,
     )
     .await
+}
+
+/// An uplink list a host can send over the in-process reload channel.
+///
+/// A plain `Vec<IpAddr>` gives every uplink weight 1. A `Vec<(IpAddr, u8)>`
+/// carries an operator link weight per uplink (1 to 10, like the second field
+/// of an ips file line), normalised the same way.
+pub trait UplinkList: Clone + Send + Sync + 'static {
+    /// The addresses and their weights, in the same order.
+    fn weighted(&self) -> (SmallVec<IpAddr, 4>, SmallVec<u8, 4>);
+}
+
+impl UplinkList for Vec<IpAddr> {
+    fn weighted(&self) -> (SmallVec<IpAddr, 4>, SmallVec<u8, 4>) {
+        (
+            self.iter().copied().collect(),
+            std::iter::repeat_n(LINK_WEIGHT_MIN, self.len()).collect(),
+        )
+    }
+}
+
+impl UplinkList for Vec<(IpAddr, u8)> {
+    fn weighted(&self) -> (SmallVec<IpAddr, 4>, SmallVec<u8, 4>) {
+        let ips = self.iter().map(|(ip, _)| *ip).collect();
+        let mut weights: SmallVec<u8, 4> = self.iter().map(|(_, weight)| *weight).collect();
+        normalise_link_weights(&mut weights);
+        (ips, weights)
+    }
 }
 
 /// Run the sender, taking live uplink changes from `uplinks` as well as from
@@ -120,13 +148,14 @@ pub async fn run_sender_with_config(
 /// - Each later value sent on the channel replaces the uplink set in place,
 ///   like a SIGHUP reload: new IPs get an uplink, missing ones are torn down,
 ///   and the ones that stay keep their sockets. The SRTLA group and the SRT
-///   session survive. Every uplink from the channel has weight 1.
+///   session survive. Weights come with the list (see [`UplinkList`]); a
+///   reload may change only the weights.
 /// - An empty list is refused and the current uplinks stay, like an ips file
 ///   without a valid IP.
 /// - Dropping the [`watch::Sender`] stops the live updates; the sender keeps
 ///   running on the uplinks it has.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_sender_with_uplink_reload(
+pub async fn run_sender_with_uplink_reload<U: UplinkList>(
     local_srt_port: u16,
     listen_addr: IpAddr,
     receiver_host: &str,
@@ -137,7 +166,7 @@ pub async fn run_sender_with_uplink_reload(
     critical_window: srtla_core::priority::CriticalWindow,
     subscription_hub: crate::subscriptions::SubscriptionHub,
     binder: std::sync::Arc<dyn crate::net::UplinkBinder>,
-    mut uplinks: Option<watch::Receiver<Vec<IpAddr>>>,
+    mut uplinks: Option<watch::Receiver<U>>,
 ) -> Result<()> {
     info!(
         "starting srtla_send: local_srt_port={}, receiver={}:{}, ips_file={}, mode={}",
@@ -179,13 +208,10 @@ pub async fn run_sender_with_uplink_reload(
 
     let from_channel = uplinks
         .as_mut()
-        .map(|rx| rx.borrow_and_update().clone())
-        .filter(|ips| !ips.is_empty());
+        .map(|rx| rx.borrow_and_update().weighted())
+        .filter(|(ips, _)| !ips.is_empty());
     let (ips, weights) = match from_channel {
-        Some(ips) => {
-            let weights = std::iter::repeat_n(LINK_WEIGHT_MIN, ips.len()).collect();
-            (SmallVec::from_vec(ips), weights)
-        }
+        Some(weighted) => weighted,
         None => read_weighted_ip_list(ips_file)?,
     };
     debug!("uplink IPs loaded: {}", describe_weights(&ips, &weights));
@@ -457,7 +483,7 @@ pub async fn run_sender_with_uplink_reload(
                     }
                     $($sighup_branch)*
                     update = next_uplink_list(&mut uplinks) => {
-                        let Some(ips) = update else {
+                        let Some((ips, weights)) = update else {
                             info!("uplink channel closed; keeping current uplinks");
                             continue;
                         };
@@ -466,8 +492,6 @@ pub async fn run_sender_with_uplink_reload(
                             continue;
                         }
                         info!("received uplink list with {} IPs", ips.len());
-                        let weights = std::iter::repeat_n(LINK_WEIGHT_MIN, ips.len()).collect();
-                        let ips = SmallVec::from_vec(ips);
                         let lookup = reload_lookup(
                             &connections,
                             &conn_io,
@@ -563,14 +587,14 @@ pub async fn run_sender_with_uplink_reload(
 /// The next uplink list from the host. `None` once the host drops its end of
 /// the channel, after which this future never resolves again; without a channel
 /// it never resolves at all.
-async fn next_uplink_list(
-    uplinks: &mut Option<watch::Receiver<Vec<IpAddr>>>,
-) -> Option<Vec<IpAddr>> {
+async fn next_uplink_list<U: UplinkList>(
+    uplinks: &mut Option<watch::Receiver<U>>,
+) -> Option<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>)> {
     let Some(rx) = uplinks.as_mut() else {
         return std::future::pending().await;
     };
     match rx.changed().await {
-        Ok(()) => Some(rx.borrow_and_update().clone()),
+        Ok(()) => Some(rx.borrow_and_update().weighted()),
         Err(_) => {
             *uplinks = None;
             None

@@ -296,7 +296,7 @@ On Windows this arm is disabled; restart the process after editing the IP list.
 
 ### In-process reload (library hosts)
 
-An app that runs the sender inside its own process (Android, iOS, macOS, Linux or Windows) cannot use SIGHUP, which would reach the whole app. It calls `sender::run_sender_with_uplink_reload` with a `tokio::sync::watch::Receiver<Vec<IpAddr>>` instead. A non-empty list in the channel at startup is the initial uplink set. Each later `send` replaces the uplinks in place, the same way a SIGHUP reload does: the SRTLA group and the SRT session stay up, and only the added or removed uplinks change. An empty list is refused. `run_sender_with_config` is the same call without a channel.
+An app that runs the sender inside its own process (Android, iOS, macOS, Linux or Windows) cannot use SIGHUP, which would reach the whole app. It calls `sender::run_sender_with_uplink_reload` with a `tokio::sync::watch::Receiver<Vec<IpAddr>>` instead. A non-empty list in the channel at startup is the initial uplink set. Each later `send` replaces the uplinks in place, the same way a SIGHUP reload does: the SRTLA group and the SRT session stay up, and only the added or removed uplinks change. An empty list is refused. To give links a priority, use a `watch::Receiver<Vec<(IpAddr, u8)>>`: the second value is the same weight (1 to 10) as in the ips file, and a new list may change only the weights. `run_sender_with_config` is the same call without a channel.
 
 ```rust
 let (uplinks_tx, uplinks_rx) = tokio::sync::watch::channel(vec![wifi_ip, cell_ip]);
