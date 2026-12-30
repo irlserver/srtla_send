@@ -1,0 +1,23 @@
+crates/srtla-core/src/connection/mod.rs
+  s_de001c13429b7f::t_fdd8362328194b 196-198,916-918,920-921
+crates/srtla-core/src/connection/rtt.rs
+  s_de001c13429b7f::t_c7ac353b84f7b1 149-150,155,158-162,336,459,483,495,513
+crates/srtla-core/src/selection/classifier.rs
+  s_de001c13429b7f::t_7c0b37c5d6c5bf 26-30,98-101,208-211,359-361,395-404,409,457-458,706-744,764,795,801,811,835,885,919,951,979
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "41b8b6555d55d6f65eda49f08231fdaf4a0a901a",
+  "prompts": {},
+  "sessions": {
+    "s_de001c13429b7f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "130333cf-6d5d-4f8e-8943-66ac28e53582",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Thomas Lekanger <mail@datagutt.no>"
+    }
+  }
+}
