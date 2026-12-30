@@ -622,9 +622,11 @@ mod tests {
         echo(&mut conn, t + 1_000);
         assert!(!conn.delivers_nothing(t + 10_000));
 
-        // One more, and the oldest has had 2 s: none of them arrived, and the
-        // keepalive echoes in between do not say otherwise.
+        // One more, and all of them get 2 s from then: the nineteen before the
+        // pause may have arrived without filling an ACK interval. Keepalive
+        // echoes in between do not count as delivery.
         send(&mut conn, 19, t + 10_000);
+        let t = t + 10_000;
         assert!(!conn.delivers_nothing(t + 1_999));
         assert!(conn.delivers_nothing(t + 2_000));
         echo(&mut conn, t + 2_000);
@@ -634,6 +636,39 @@ mod tests {
         conn.note_srtla_ack_arrival(&[7], t + 2_200);
         assert!(!conn.delivers_nothing(t + 2_200));
         assert!(!conn.delivers_nothing(t + 60_000));
+
+        // Packets sent before registration say nothing about the link.
+        for seq in 100..130 {
+            send(&mut conn, seq, t + 60_000);
+        }
+        assert!(conn.delivers_nothing(t + 63_000));
+        conn.clear_pre_registration_state(t + 63_000);
+        assert!(!conn.delivers_nothing(t + 63_000));
+    }
+
+    #[test]
+    fn a_full_queue_does_not_use_up_a_re_test() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(create_test_connection());
+        let t = now_ms();
+        conn.stall_gated = true;
+        let mut pkt = [0u8; 188];
+        pkt[..4].copy_from_slice(&7u32.to_be_bytes());
+        for seq in 0..20 {
+            conn.queue_data_packet(&pkt, Some(seq), t);
+            conn.flush_batch(t, |b| Ok::<_, ()>(b.len())).unwrap();
+        }
+        let t = t + 3_000;
+        assert!(conn.delivers_nothing(t));
+        // The kernel takes nothing, so the queue fills up.
+        for seq in 100..2_000 {
+            conn.queue_data_packet(&pkt, Some(seq), t);
+        }
+        for _ in 0..20 {
+            assert_eq!(conn.maybe_queue_probe_packet(&pkt, 7, t), None);
+        }
+        conn.flush_batch(t, |b| Ok::<_, ()>(b.len())).unwrap();
+        assert!(conn.maybe_queue_probe_packet(&pkt, 7, t).is_some());
     }
 
     #[test]

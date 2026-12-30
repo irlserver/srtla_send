@@ -44,7 +44,7 @@ fn build_connection(local_ip: IpAddr, label: String) -> SrtlaConnection {
         unproven_sends: 0,
         first_unproven_send_ms: 0,
         undelivered_sends: 0,
-        first_undelivered_send_ms: 0,
+        undelivered_since_ms: 0,
         retest_probes_left: 0,
         next_retest_ms: 0,
         stall_gated: false,

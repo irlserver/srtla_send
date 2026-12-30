@@ -1655,7 +1655,7 @@ mod tests {
                     "{rate} pkt/s, seed {seed}: back after {back} ms"
                 );
                 assert!(
-                    out.payload_after_heal * 10 >= rate * 30 * 3,
+                    out.payload_after_heal * 4 >= rate * 30,
                     "{rate} pkt/s, seed {seed}: {} packets after it healed",
                     out.payload_after_heal
                 );

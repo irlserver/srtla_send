@@ -71,8 +71,8 @@ pub const STALL_UNPROVEN_FEEDBACK_FLOOR_MS: u64 = 100;
 /// is never judged by this.
 pub const NO_DELIVERY_MIN_SENDS: u32 = 2 * RECEIVER_ACK_INTERVAL_PACKETS;
 
-/// Least time (ms) since the oldest of those sends before the link is judged
-/// to deliver nothing. Keepalive echoes do not count against it: a path can
+/// Least time (ms) since the link had sent that many before it is judged to
+/// deliver nothing. Keepalive echoes do not count against it: a path can
 /// echo keepalives and lose every data packet.
 pub const NO_DELIVERY_MIN_MS: u64 = 2_000;
 

@@ -639,7 +639,7 @@ mod tests {
         let dead = conns[1].conn_id;
         let now = 100_000;
         conns[1].undelivered_sends = 2 * crate::config_snapshot::RECEIVER_ACK_INTERVAL_PACKETS;
-        conns[1].first_undelivered_send_ms = now - 1_000;
+        conns[1].undelivered_since_ms = now - 1_000;
 
         let mut filter = WeakLinkFilter::new();
         let (weak, _) = verdict(&filter.classify(&conns, 0, now), dead);
