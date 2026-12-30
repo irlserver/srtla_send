@@ -1965,4 +1965,63 @@ mod tests {
             .count();
         assert_eq!(due, 3);
     }
+
+    #[test]
+    fn a_higher_rtt_without_proof_does_not_end_a_missing_ack_pull() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(create_test_connections(2));
+        let now = now_ms();
+        make_unacked(&mut conns[0], now, 40, now - UNACKED_PULL_FLOOR_MS);
+        make_healthy_busy(&mut conns[1], now);
+        let _ = select_connection_idx(&mut conns, None, now, &enhanced());
+        assert!(conns[0].is_unacked_pulled());
+
+        // A late cumulative SRT ACK: an RTT sample, no delivery proof. The wait
+        // grows past the time owed, but the ACKs are still missing.
+        let later = now + 1;
+        conns[0].rtt.update_estimate(400, later);
+        conns[1].last_ack_or_rtt_sample_ms = later;
+        assert!(!conns[0].is_missing_acks(later, STALL_ACK_STALE_MS));
+        let _ = select_connection_idx(&mut conns, None, later, &enhanced());
+        assert!(conns[0].stall_gated, "only proof ends the pull");
+        assert!(conns[0].is_unacked_pulled());
+
+        conns[0].note_srtla_ack_proof(later);
+        let _ = select_connection_idx(&mut conns, None, later, &enhanced());
+        assert!(!conns[0].stall_gated);
+    }
+
+    #[test]
+    fn a_pull_that_went_mute_returns_to_the_missing_ack_rule_when_the_link_speaks() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(create_test_connections(2));
+        let now = now_ms();
+        make_unacked(&mut conns[0], now, 40, now - UNACKED_PULL_FLOOR_MS);
+        conns[0].in_flight_packets = STALL_MIN_IN_FLIGHT_PACKETS;
+        make_healthy_busy(&mut conns[1], now);
+        let _ = select_connection_idx(&mut conns, None, now, &enhanced());
+        assert!(conns[0].is_unacked_pulled());
+
+        // Silent altogether for a while: the mute rule takes over.
+        let mute_at = now + 300;
+        conns[1].last_ack_or_rtt_sample_ms = mute_at;
+        conns[1].last_received = Some(mute_at);
+        let _ = select_connection_idx(&mut conns, None, mute_at, &enhanced());
+        assert!(conns[0].stall_gated);
+        assert!(!conns[0].is_unacked_pulled(), "pulled for silence now");
+
+        // It hears the receiver again but has proven nothing: missing ACKs
+        // again, with the faster probes.
+        let spoke_at = mute_at + 10;
+        conns[0].last_received = Some(spoke_at);
+        conns[1].last_ack_or_rtt_sample_ms = spoke_at;
+        conns[1].last_received = Some(spoke_at);
+        let _ = select_connection_idx(&mut conns, None, spoke_at, &enhanced());
+        assert!(conns[0].stall_gated);
+        assert!(conns[0].is_unacked_pulled());
+        let due = (0..UNACKED_PULL_PROBE_ONE_IN_N * 2)
+            .filter(|_| conns[0].stall_probe_due())
+            .count();
+        assert_eq!(due, 2);
+    }
 }

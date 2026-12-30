@@ -742,10 +742,11 @@ impl SrtlaConnection {
                     self.load_packets(),
                     self.unproven_sends
                 );
-            } else if mute {
-                // The link went quiet altogether: from here on the mute pull's
-                // rule (released when it speaks) applies.
-                self.silence_pull_on_acks = false;
+            } else {
+                // Whichever cause holds now decides how the pull ends: gone quiet
+                // altogether, the mute rule (released when it speaks); speaking
+                // again without proof, the missing-ACK rule (and its probes).
+                self.silence_pull_on_acks = unacked;
             }
             self.silence_pulled = true;
             return;
@@ -754,9 +755,13 @@ impl SrtlaConnection {
             return;
         }
         if self.silence_pull_on_acks {
-            // Not missing ACKs any more: proof arrived (or the link reset).
-            self.silence_pulled = false;
-            self.silence_pull_on_acks = false;
+            // Only proof ends it (it clears the ACK debt), or the link going
+            // down. A late cumulative SRT ACK can raise the RTT and with it the
+            // wait in `is_missing_acks` without proving anything.
+            if self.acks_owed_since_ms == 0 || !self.connected {
+                self.silence_pulled = false;
+                self.silence_pull_on_acks = false;
+            }
             return;
         }
         let window = self.silence_pull_window_ms(stale_ceiling_ms);
