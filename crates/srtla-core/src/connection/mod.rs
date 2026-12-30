@@ -193,9 +193,9 @@ const IN_FLIGHT_CAP_MIN_RTT_MS: f64 = 25.0;
 /// the burst onto a link that comes back.
 pub const IN_FLIGHT_CAP_MIN_PACKETS: i32 = 16;
 
-/// Sequences whose batch-queue wait a link remembers. Above any in-flight
-/// count the cap allows.
-pub(crate) const FLUSH_WAIT_SLOTS: usize = 4096;
+/// Sequences whose batch-queue wait a link remembers, as many as it tracks on
+/// its path.
+pub(crate) const FLUSH_WAIT_SLOTS: usize = ON_PATH_MAX;
 
 /// One outstanding duplicate probe.
 #[derive(Debug, Clone, Copy)]
@@ -913,13 +913,12 @@ impl SrtlaConnection {
         result.map(|_| ())
     }
 
-    /// How long `seq` waited in this link's batch queue before it was sent,
-    /// 0 when it is no longer remembered. Kept for the last
-    /// [`FLUSH_WAIT_SLOTS`] sequences, enough for every packet still in flight.
-    pub fn flush_wait_ms(&self, seq: i32) -> u64 {
+    /// How long `seq` waited in this link's batch queue before it was sent.
+    /// `None` once a sequence [`FLUSH_WAIT_SLOTS`] later took its place.
+    pub fn flush_wait_ms(&self, seq: i32) -> Option<u64> {
         match self.flush_waits[seq as u32 as usize % FLUSH_WAIT_SLOTS] {
-            (s, wait) if s == seq => u64::from(wait),
-            _ => 0,
+            (s, wait) if s == seq => Some(u64::from(wait)),
+            _ => None,
         }
     }
 

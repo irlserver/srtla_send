@@ -146,17 +146,20 @@ impl RttTracker {
     /// every packet waits for the flush timer, and a link that goes from
     /// light to heavy load would see its floor rise with no queue anywhere.
     /// `local_wait_ms` is that wait; the detector gets the round trip
-    /// without it (see [`QueueDelayDetector`]).
+    /// without it (see [`QueueDelayDetector`]), and no sample when the wait
+    /// is not known.
     pub fn record_data_round_trip(
         &mut self,
         sent_ms: u64,
         now_ms: u64,
-        local_wait_ms: u64,
+        local_wait_ms: Option<u64>,
     ) -> Option<u64> {
         let rtt = self.record_round_trip(sent_ms, now_ms)?;
-        let path_ms = rtt.saturating_sub(local_wait_ms).max(1);
-        self.queue_delay.record(now_ms, path_ms as f64);
-        self.rtt_masd_ms = self.queue_delay.jitter_ms();
+        if let Some(wait) = local_wait_ms {
+            let path_ms = rtt.saturating_sub(wait).max(1);
+            self.queue_delay.record(now_ms, path_ms as f64);
+            self.rtt_masd_ms = self.queue_delay.jitter_ms();
+        }
         Some(rtt)
     }
 
@@ -330,7 +333,7 @@ mod tests {
         let mut now = t;
         while now < t + span_ms {
             now += step_ms;
-            tracker.record_data_round_trip(now - rtt, now, 0);
+            tracker.record_data_round_trip(now - rtt, now, Some(0));
         }
         now
     }
@@ -453,7 +456,7 @@ mod tests {
         for i in 0..80u64 {
             let rtt = if i % 2 == 0 { 40 } else { 60 };
             let now = T0 + i * 100;
-            tracker.record_data_round_trip(now - rtt, now, 0);
+            tracker.record_data_round_trip(now - rtt, now, Some(0));
         }
         assert!(
             !tracker.queue_building_suspected(),
@@ -477,7 +480,7 @@ mod tests {
         let mut now = T0 + 20_000;
         for i in 0..400u64 {
             now += 10;
-            tracker.record_data_round_trip(now - (37 + i % 8), now, 0);
+            tracker.record_data_round_trip(now - (37 + i % 8), now, Some(0));
         }
         assert!(
             !tracker.queue_building_suspected(),
@@ -489,7 +492,7 @@ mod tests {
         // than the fast window, still trips.
         for i in 0..600u64 {
             now += 10;
-            tracker.record_data_round_trip(now - (37 + (i / 4).min(60) + i % 8), now, 0);
+            tracker.record_data_round_trip(now - (37 + (i / 4).min(60) + i % 8), now, Some(0));
         }
         assert!(tracker.queue_building_suspected());
     }
@@ -507,7 +510,7 @@ mod tests {
         for _ in 0..60 {
             rtt += 2;
             t += 100;
-            tracker.record_data_round_trip(t - rtt, t, 0);
+            tracker.record_data_round_trip(t - rtt, t, Some(0));
         }
         assert!(
             tracker.queue_building_suspected(),
