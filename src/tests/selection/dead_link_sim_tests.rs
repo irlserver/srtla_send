@@ -129,6 +129,10 @@ mod tests {
         last_payload_after_cut_ms: Option<u64>,
         /// Payload packets put on the cut link more than 5 s after the cut.
         payload_after_5s: u64,
+        /// Simulated ms from the path's recovery to the first payload packet
+        /// put on it, and how many it got from then on.
+        payload_after_heal_ms: Option<u64>,
+        payload_after_heal: u64,
     }
 
     struct Sim<const N: usize = 2> {
@@ -184,6 +188,10 @@ mod tests {
         fresh_after_gate: u64,
         retransmits_after_gate: u64,
         cut_started: u64,
+        /// When the watched link healed, `None` before.
+        healed_at: Option<u64>,
+        first_payload_after_heal_ms: Option<u64>,
+        payload_after_heal: u64,
         last_payload_after_cut_ms: Option<u64>,
         dead_payload_ms: Vec<u64>,
         /// Per link, a window (simulated ms from the start, end exclusive) in
@@ -262,6 +270,9 @@ mod tests {
                 fresh_after_gate: 0,
                 retransmits_after_gate: 0,
                 cut_started: 0,
+                healed_at: None,
+                first_payload_after_heal_ms: None,
+                payload_after_heal: 0,
                 last_payload_after_cut_ms: None,
                 dead_payload_ms: Vec::new(),
                 srtla_ack_gap: [None; N],
@@ -396,6 +407,12 @@ mod tests {
                 self.last_payload_after_cut_ms = Some(now - self.cut_started);
                 self.dead_payload_ms.push(now - self.cut_started);
             }
+            if idx == self.watch
+                && let Some(healed) = self.healed_at
+            {
+                self.first_payload_after_heal_ms.get_or_insert(now - healed);
+                self.payload_after_heal += 1;
+            }
             if idx == self.watch && self.watch_cut && self.watch_gated {
                 if rtx {
                     self.retransmits_after_gate += 1;
@@ -407,15 +424,11 @@ mod tests {
                 self.flush(idx, now);
             }
             for i in 0..self.conns.len() {
-                let c = &self.conns[i];
-                if i == idx || !(c.is_stall_gated() || c.is_quality_excluded()) || !c.connected {
+                if i == idx {
                     continue;
                 }
-                if !self.conns[i].stall_probe_due() {
-                    continue;
-                }
-                let probe = self.data_packet(seq, true);
-                if self.conns[i].queue_probe_packet(&probe, seq, now) {
+                let pkt = self.data_packet(seq, false);
+                if self.conns[i].maybe_queue_probe_packet(&pkt, seq, now) == Some(true) {
                     self.flush(i, now);
                 }
             }
@@ -596,7 +609,7 @@ mod tests {
             }
             let verdicts = self
                 .classifier
-                .classify(&self.conns, self.latency_ms as u32)
+                .classify(&self.conns, self.latency_ms as u32, now)
                 .per_link;
             let link_cc = self.link_cc.tick_all(&self.conns, now);
             for conn in self.conns.iter_mut() {
@@ -666,6 +679,9 @@ mod tests {
                 if cut_at == Some(ms) {
                     self.cut_started = now;
                 }
+                if heal_at == Some(ms) {
+                    self.healed_at = Some(now);
+                }
                 while let Some(Reverse((at, id))) = self.events.peek().copied() {
                     if at > now {
                         break;
@@ -730,6 +746,8 @@ mod tests {
                 }
             }
             out.payload_into_dead_path = self.dead_payload_ms.len() as u64;
+            out.payload_after_heal_ms = self.first_payload_after_heal_ms;
+            out.payload_after_heal = self.payload_after_heal;
             out.last_payload_after_cut_ms = self.last_payload_after_cut_ms;
             out.payload_after_5s =
                 self.dead_payload_ms.iter().filter(|&&t| t > 5_000).count() as u64;
@@ -1542,6 +1560,107 @@ mod tests {
                 cap_steps: Vec::new(),
                 watch_bloat: None,
             });
+        }
+    }
+
+    /// Two equal links of real 1316-byte packets, so the classifier runs, with
+    /// link 0 losing all data from `dies_ms` while it echoes keepalives, and
+    /// delivering again from `heals_ms`.
+    fn drops_data(
+        rate: u64,
+        seed: u64,
+        dies_ms: u64,
+        heals_ms: Option<u64>,
+        run_ms: u64,
+    ) -> (Sim, Outcome) {
+        let mut sim = jittered([30, 45], seed);
+        sim.packet_bytes = 1316;
+        sim.burst_ms = 33;
+        sim.latency_ms = 1_000;
+        let mut steps = vec![Step {
+            at_ms: dies_ms,
+            link: 0,
+            state: PathState::DropsData,
+        }];
+        if let Some(at_ms) = heals_ms {
+            steps.push(Step {
+                at_ms,
+                link: 0,
+                state: PathState::Alive { loss_permille: 0 },
+            });
+        }
+        let out = sim.run(rate, run_ms, &steps, 0);
+        (sim, out)
+    }
+
+    /// Payload put on link 0 more than 3 s after it stopped delivering.
+    fn late_payload(sim: &Sim) -> usize {
+        sim.dead_payload_ms.iter().filter(|&&t| t > 3_000).count()
+    }
+
+    #[test]
+    fn a_link_that_never_delivers_gets_no_payload_after_its_first_seconds() {
+        for rate in [60, 190, 400] {
+            for seed in 0..3 {
+                let (sim, out) = drops_data(rate, 0x0dd0 ^ (seed << 16) ^ rate, 0, None, 40_000);
+                assert_eq!(late_payload(&sim), 0, "{rate} pkt/s, seed {seed}");
+                assert_eq!(out.receiver_drops, 0, "{rate} pkt/s, seed {seed}");
+                assert!(
+                    sim.conns[0].weak && sim.conns[0].weak_for_delay,
+                    "{rate} pkt/s, seed {seed}"
+                );
+                assert!(
+                    sim.conns[0].is_quality_excluded(),
+                    "{rate} pkt/s, seed {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_that_stops_delivering_while_it_echoes_keepalives_is_set_aside() {
+        for rate in [60, 190, 400] {
+            for seed in 0..3 {
+                let (sim, out) =
+                    drops_data(rate, 0x5d0d ^ (seed << 16) ^ rate, 10_000, None, 40_000);
+                assert_eq!(late_payload(&sim), 0, "{rate} pkt/s, seed {seed}");
+                assert_eq!(out.receiver_drops, 0, "{rate} pkt/s, seed {seed}");
+                assert!(
+                    sim.conns[0].weak && sim.conns[0].weak_for_delay,
+                    "{rate} pkt/s, seed {seed}"
+                );
+                // It carried its part until then.
+                assert!(
+                    sim.share(0) > 0.1,
+                    "{rate} pkt/s, seed {seed}: {:.3}",
+                    sim.share(0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_that_starts_delivering_after_30_s_comes_back() {
+        for rate in [60, 190, 400] {
+            for seed in 0..3 {
+                let (sim, out) =
+                    drops_data(rate, 0xc0de ^ (seed << 16) ^ rate, 0, Some(30_000), 60_000);
+                assert_eq!(late_payload(&sim), 0, "{rate} pkt/s, seed {seed}");
+                assert_eq!(out.receiver_drops, 0, "{rate} pkt/s, seed {seed}");
+                // A re-test every 5 s finds it working, and it takes a real part
+                // of the stream again.
+                let back = out.payload_after_heal_ms.unwrap_or(u64::MAX);
+                assert!(
+                    back <= 6_000,
+                    "{rate} pkt/s, seed {seed}: back after {back} ms"
+                );
+                assert!(
+                    out.payload_after_heal * 10 >= rate * 30 * 3,
+                    "{rate} pkt/s, seed {seed}: {} packets after it healed",
+                    out.payload_after_heal
+                );
+                assert!(!sim.conns[0].weak, "{rate} pkt/s, seed {seed}");
+            }
         }
     }
 }

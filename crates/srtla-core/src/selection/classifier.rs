@@ -23,6 +23,11 @@
 //!      housekeeping ticks. Both signals flip on a single evaluation, so
 //!      the streak latch filters one-tick (~1s) blips before the gate
 //!      demotes routing weight, or
+//!    - it was given data and none of it arrived (see
+//!      `SrtlaConnection::delivers_nothing`). Keepalive echoes cannot clear
+//!      this, because a path can echo them and lose every data packet. It is
+//!      held off unique payload like a late link and gets duplicate probes, and
+//!      the first SRTLA ACK on it clears the verdict, or
 //!    - its share of total throughput stays below the entering
 //!      threshold for `SHARE_SUSTAIN_TICKS` ticks while its path is at
 //!      least half full. Once weak, the link stays weak until its share
@@ -163,21 +168,26 @@ pub enum WeakReason {
     /// Link's throughput share is below the entering threshold (or, if
     /// previously weak, below the leaving threshold).
     LowShare,
+    /// Link was given data and the receiver reported none of it arrived.
+    NoDelivery,
     /// Total throughput below the classification floor — every link
     /// reported as not-weak.
     Bypassed,
 }
 
 impl WeakReason {
-    /// Whether this verdict is about *delay* — the link is late, not merely
-    /// under-used. Selection treats the two differently: a late link must not
-    /// carry unique payload at all (its packets are what stalls the receiver's
-    /// reorder buffer), while an under-used one is kept on a small share of
-    /// real traffic, which is how it earns back the throughput share that
-    /// clears the verdict.
+    /// Whether this verdict is about *delay* — the link is late, or delivers
+    /// nothing at all, not merely under-used. Selection treats the two
+    /// differently: a late link must not carry unique payload at all (its
+    /// packets are what stalls the receiver's reorder buffer), while an
+    /// under-used one is kept on a small share of real traffic, which is how
+    /// it earns back the throughput share that clears the verdict.
     #[inline(always)]
     pub fn is_delay(self) -> bool {
-        matches!(self, WeakReason::HighRtt | WeakReason::QueueBuilding)
+        matches!(
+            self,
+            WeakReason::HighRtt | WeakReason::QueueBuilding | WeakReason::NoDelivery
+        )
     }
 }
 
@@ -243,6 +253,7 @@ impl WeakLinkFilter {
         &mut self,
         conns: &[SrtlaConnection],
         negotiated_latency_ms: u32,
+        now_ms: u64,
     ) -> ClassificationResult {
         let mut per_link: Vec<LinkClassification> = Vec::with_capacity(conns.len());
 
@@ -402,7 +413,11 @@ impl WeakLinkFilter {
             };
             entry.low_share_streak = low_share_streak;
 
-            let (weak, reason) = if delay_weak {
+            let no_delivery = conn.delivers_nothing(now_ms);
+            let (weak, reason) = if no_delivery {
+                // No streak: the condition already spans seconds of sends.
+                (true, WeakReason::NoDelivery)
+            } else if delay_weak {
                 // Sustained: keep it rankable (the gate crushes score but
                 // never removes), so this only de-prioritises.
                 (true, delay_signal.unwrap())
@@ -424,7 +439,7 @@ impl WeakLinkFilter {
             let mut probation = entry.probation_ticks;
             let mut streak = entry.weak_streak;
             let mut backoff = entry.probation_backoff;
-            let (weak, reason) = if probation > 0 && delay_weak {
+            let (weak, reason) = if probation > 0 && (delay_weak || no_delivery) {
                 probation = 0;
                 streak = 0;
                 (weak, reason)
@@ -612,6 +627,42 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_delivers_nothing_is_held_off_payload_until_an_ack() {
+        // Both links carry the same rate, so the share check sees nothing wrong
+        // with link 1. Its receiver reports are what show it delivers nothing.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(crate::test_helpers::create_test_connections(2));
+        for c in conns.iter_mut() {
+            c.bitrate.current_bitrate_bps = 1_000_000.0;
+            set_rtt(c, 50.0);
+        }
+        let dead = conns[1].conn_id;
+        let now = 100_000;
+        conns[1].undelivered_sends = 2 * crate::config_snapshot::RECEIVER_ACK_INTERVAL_PACKETS;
+        conns[1].first_undelivered_send_ms = now - 1_000;
+
+        let mut filter = WeakLinkFilter::new();
+        let (weak, _) = verdict(&filter.classify(&conns, 0, now), dead);
+        assert!(!weak, "a second is too soon to tell");
+
+        let (weak, reason) = verdict(&filter.classify(&conns, 0, now + 1_000), dead);
+        assert!(weak);
+        assert_eq!(reason, WeakReason::NoDelivery);
+        assert!(reason.is_delay(), "it must take no unique payload");
+
+        // No probation re-test and no streak run out lifts it.
+        for tick in 2..=40 {
+            let (weak, reason) = verdict(&filter.classify(&conns, 0, now + tick * 1_000), dead);
+            assert!(weak && reason == WeakReason::NoDelivery, "tick {tick}");
+        }
+
+        // An SRTLA ACK on the link does.
+        conns[1].note_srtla_ack_arrival(&[1], now + 41_000);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, now + 41_000), dead);
+        assert!(!weak);
+    }
+
+    #[test]
     fn a_link_is_late_against_the_real_buffer_not_the_guess() {
         // Two links at 900ms and 50ms. The estimate derives its budget from the
         // *longest* RTT — 3 x 900 = 2700, max tier 1620 — so the slow link
@@ -628,9 +679,9 @@ mod tests {
         // Guessing: the slow link sets its own bar and passes.
         let mut filter = WeakLinkFilter::new();
         for _ in 0..=WEAK_SUSTAIN_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
-        let (weak, _) = verdict(&filter.classify(&conns, 0), slow);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, 0), slow);
         assert!(!weak, "the RTT estimate cannot see that 900ms is too slow");
 
         // A 500ms receive buffer: budget 1000, max tier 600. 900ms of round
@@ -638,18 +689,18 @@ mod tests {
         // retransmission is even possible.
         let mut filter = WeakLinkFilter::new();
         for _ in 0..=WEAK_SUSTAIN_TICKS {
-            filter.classify(&conns, 500);
+            filter.classify(&conns, 500, 0);
         }
-        let (weak, reason) = verdict(&filter.classify(&conns, 500), slow);
+        let (weak, reason) = verdict(&filter.classify(&conns, 500, 0), slow);
         assert!(weak, "a link that busts the real buffer must be weak");
         assert_eq!(reason, WeakReason::HighRtt);
 
         // A 4s buffer over the same links: 900ms is comfortably inside it.
         let mut filter = WeakLinkFilter::new();
         for _ in 0..=WEAK_SUSTAIN_TICKS {
-            filter.classify(&conns, 4000);
+            filter.classify(&conns, 4000, 0);
         }
-        let (weak, _) = verdict(&filter.classify(&conns, 4000), slow);
+        let (weak, _) = verdict(&filter.classify(&conns, 4000, 0), slow);
         assert!(!weak, "a generous buffer must not condemn the same link");
     }
 
@@ -674,7 +725,7 @@ mod tests {
     #[test]
     fn empty_classification_returns_bypassed() {
         let mut filter = WeakLinkFilter::new();
-        let result = filter.classify(&[], 0);
+        let result = filter.classify(&[], 0, 0);
         assert_eq!(result.selected_delay_ms, 0);
         assert!(result.per_link.is_empty());
     }
@@ -708,7 +759,7 @@ mod tests {
     fn filter_about_to_judge_share(conns: &[SrtlaConnection]) -> WeakLinkFilter {
         let mut filter = WeakLinkFilter::new();
         for _ in 1..SHARE_SUSTAIN_TICKS {
-            filter.classify(conns, 0);
+            filter.classify(conns, 0, 0);
         }
         filter
     }
@@ -721,9 +772,12 @@ mod tests {
         let id = conns[1].conn_id;
         let mut filter = WeakLinkFilter::new();
         for tick in 1..SHARE_SUSTAIN_TICKS {
-            assert!(!verdict(&filter.classify(&conns, 0), id).0, "tick {tick}");
+            assert!(
+                !verdict(&filter.classify(&conns, 0, 0), id).0,
+                "tick {tick}"
+            );
         }
-        assert!(verdict(&filter.classify(&conns, 0), id).0);
+        assert!(verdict(&filter.classify(&conns, 0, 0), id).0);
     }
 
     /// A link flagged for its share loses its traffic, so its path empties.
@@ -734,10 +788,10 @@ mod tests {
         let mut conns = starved_pair();
         let id = conns[1].conn_id;
         let mut filter = filter_about_to_judge_share(&conns);
-        assert!(verdict(&filter.classify(&conns, 0), id).0);
+        assert!(verdict(&filter.classify(&conns, 0, 0), id).0);
         crate::test_helpers::fill_path(&mut conns[1], 0);
         assert_eq!(
-            verdict(&filter.classify(&conns, 1_000), id),
+            verdict(&filter.classify(&conns, 1_000, 0), id),
             (true, WeakReason::LowShare)
         );
     }
@@ -755,7 +809,7 @@ mod tests {
         let id = conns[1].conn_id;
         let mut filter = WeakLinkFilter::new();
         assert_eq!(
-            verdict(&filter.classify(&conns, 0), id),
+            verdict(&filter.classify(&conns, 0, 0), id),
             (false, WeakReason::Healthy)
         );
         // Given work it cannot carry, the same link is weak.
@@ -763,7 +817,7 @@ mod tests {
         crate::test_helpers::fill_path(&mut conns[1], full);
         let mut filter = filter_about_to_judge_share(&conns);
         assert_eq!(
-            verdict(&filter.classify(&conns, 0), id),
+            verdict(&filter.classify(&conns, 0, 0), id),
             (true, WeakReason::NoTraffic)
         );
     }
@@ -793,13 +847,13 @@ mod tests {
         crate::test_helpers::fill_path(&mut conns[1], full);
         let id = conns[1].conn_id;
         let mut filter = filter_about_to_judge_share(&conns);
-        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "a link following its weight is not weak: {reason:?}");
 
         // Unweighted, the same 10 % is below a quarter of an even share.
         conns[0].set_link_weight(1);
         let mut filter = filter_about_to_judge_share(&conns);
-        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(weak);
         assert_eq!(reason, WeakReason::LowShare);
     }
@@ -812,14 +866,14 @@ mod tests {
 
         // Share-weak every tick, and stays gated right up to the trigger tick.
         for tick in 0..PROBATION_INTERVAL_TICKS {
-            let r = filter.classify(&conns, 0);
+            let r = filter.classify(&conns, 0, 0);
             let (weak, reason) = verdict(&r, id);
             assert!(weak, "tick {tick}: starved link should be weak");
             assert_eq!(reason, WeakReason::LowShare);
         }
 
         // Window opens: real traffic is the only way to re-prove share.
-        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "probation must re-test the starved link");
         assert_eq!(reason, WeakReason::Healthy);
     }
@@ -835,26 +889,26 @@ mod tests {
         let mut filter = filter_about_to_judge_share(&conns);
 
         for _ in 0..PROBATION_INTERVAL_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
         // First window tick: still fast, so the re-test proceeds.
-        let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "precondition: the window opened");
 
         // Loaded at last, the link turns out to be badly late. A delay verdict
         // needs WEAK_SUSTAIN_TICKS consecutive samples to latch.
         set_rtt(&mut conns[1], 3000.0);
-        let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "one late sample is still just a blip");
 
-        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(weak, "a sustained delay verdict must end the re-test");
         assert_eq!(reason, WeakReason::HighRtt);
 
         // ...and it is cancelled, not merely suspended: the remaining window
         // ticks must not resume handing the link unique payload.
         for tick in 0..PROBATION_WINDOW_TICKS {
-            let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+            let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
             assert!(weak, "tick {tick} after cancellation must stay gated");
             assert_eq!(reason, WeakReason::HighRtt);
         }
@@ -886,27 +940,27 @@ mod tests {
 
         // First re-test, at the base interval.
         for _ in 0..PROBATION_INTERVAL_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
-        let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "precondition: the first window opened");
         // Run the window out. The link is still starved, so it fails.
         for _ in 1..PROBATION_WINDOW_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
 
         // Where the old code re-tested again, the link must stay gated.
         for tick in 0..PROBATION_INTERVAL_TICKS {
-            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
             assert!(weak, "tick {tick}: a failed re-test must not retry on time");
         }
         // It gets its second chance only after the doubled interval — the last
         // of which is the arming tick, still gated.
         for tick in 0..PROBATION_INTERVAL_TICKS {
-            let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+            let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
             assert!(weak, "tick {tick}: still inside the doubled interval");
         }
-        let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "the doubled interval must still re-test eventually");
     }
 
@@ -920,10 +974,10 @@ mod tests {
 
         // Earn and fail one window, escalating to 2x.
         for _ in 0..=PROBATION_INTERVAL_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
         for _ in 1..PROBATION_WINDOW_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
         assert_eq!(
             filter.state.get(&id).map(|s| s.probation_backoff),
@@ -933,7 +987,7 @@ mod tests {
 
         // The link recovers and carries a real share outside any window.
         conns[1].bitrate.current_bitrate_bps = 900_000.0;
-        let (weak, _) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, _) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(!weak, "a link at full share is not weak");
         assert_eq!(
             filter.state.get(&id).map(|s| s.probation_backoff),
@@ -951,14 +1005,14 @@ mod tests {
         let mut filter = filter_about_to_judge_share(&conns);
 
         for _ in 0..=PROBATION_INTERVAL_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
         // Loaded at last, the link turns out to be late; the window cancels.
         set_rtt(&mut conns[1], 3000.0);
         for _ in 0..=WEAK_SUSTAIN_TICKS {
-            filter.classify(&conns, 0);
+            filter.classify(&conns, 0, 0);
         }
-        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
         assert!(weak, "precondition: the re-test was cancelled");
         assert_eq!(reason, WeakReason::HighRtt);
         assert_eq!(
@@ -979,7 +1033,7 @@ mod tests {
         let mut filter = filter_about_to_judge_share(&conns);
 
         for tick in 0..(PROBATION_INTERVAL_TICKS * 2) {
-            let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+            let (weak, reason) = verdict(&filter.classify(&conns, 0, 0), id);
             assert!(weak, "tick {tick}: a late link stays weak");
             if tick >= WEAK_SUSTAIN_TICKS {
                 assert_eq!(
