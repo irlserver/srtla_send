@@ -182,14 +182,17 @@ pub const SILENCE_PULL_FLOOR_MS: u64 = 250;
 /// the decision.
 pub const SILENCE_PULL_RTT_MULT: u64 = 2;
 
-/// Unproven payload sends after which a link owes its receiver ACKs: three
+/// Unproven payload sends after which a link owes its receiver ACKs: four
 /// receiver ACK intervals. The silence pull above never fires on a link whose
 /// uplink alone has failed, because `srtla_rec` sends SRT ACKs and NAKs on
 /// every link and those keep refreshing its inbound liveness. What such a link
-/// stops getting is its *own* SRTLA ACKs. Three intervals means three ACKs in a
-/// row went missing, so a live link with 10 % loss on its packets and its ACKs
-/// still almost never qualifies.
-pub const UNACKED_PULL_MIN_UNPROVEN_SENDS: u32 = 3 * RECEIVER_ACK_INTERVAL_PACKETS;
+/// stops getting is its *own* SRTLA ACKs. The count restarts at a proof that
+/// can land anywhere in the receiver's ten-packet ACK cycle, so the next ACK
+/// may be due within a few sends: four intervals means at least three ACKs in
+/// a row went missing. Three intervals (two in a row) pulled live links with
+/// 10 % loss on their packets and their ACKs (see
+/// `both_lossy_links_at_low_rates_keep_their_place`).
+pub const UNACKED_PULL_MIN_UNPROVEN_SENDS: u32 = 4 * RECEIVER_ACK_INTERVAL_PACKETS;
 
 /// Floor (ms) on how long after that send the last of those ACKs may be late
 /// before the link is pulled (see [`UNACKED_PULL_JITTER_MULT`]).
