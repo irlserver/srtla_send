@@ -72,8 +72,11 @@ const SHARE_50_PERMILLE: u64 = 500;
 const SHARE_25_PERMILLE: u64 = 250;
 
 /// Entering / leaving thresholds expressed as a permille of fair share.
-/// `enter_share = (1000 / n_links) * 0.25`; `leave_share = ... * 0.75`.
-/// 3× hysteresis ratio.
+/// `enter_share = fair * 0.25`; `leave_share = fair * 0.75`, 3× hysteresis
+/// ratio. A link's fair share is its operator weight's part of the weights of
+/// all connected links (`1000 / n_links` when no link is weighted), so a link
+/// the operator asked to carry less is measured against the smaller share it
+/// is meant to carry, not flagged weak for following the weights.
 const ENTER_FAIR_SHARE_NUMERATOR: u64 = 250;
 const LEAVE_FAIR_SHARE_NUMERATOR: u64 = 750;
 
@@ -237,6 +240,8 @@ impl WeakLinkFilter {
         let mut total_bps: f64 = 0.0;
         let mut longest_rtt_ms: u32 = 0;
         let mut connected_count: usize = 0;
+        let mut weight_sum: u64 = 0;
+        let mut lowest_weight: u8 = u8::MAX;
 
         for conn in conns {
             if !conn.connected {
@@ -244,6 +249,8 @@ impl WeakLinkFilter {
             }
             let t = conn.telemetry(0);
             connected_count += 1;
+            weight_sum += u64::from(conn.link_weight.max(1));
+            lowest_weight = lowest_weight.min(conn.link_weight.max(1));
             total_bps += t.bitrate_bps.max(0.0);
             let rtt_ms = t.rtt_ms as u32;
             if rtt_ms > longest_rtt_ms {
@@ -310,9 +317,7 @@ impl WeakLinkFilter {
         );
 
         // Third pass: classify each link.
-        let n_connected = connected_count as u64;
-        let enter_threshold_permille = (ENTER_FAIR_SHARE_NUMERATOR / n_connected) as u32;
-        let leave_threshold_permille = (LEAVE_FAIR_SHARE_NUMERATOR / n_connected) as u32;
+        let weight_sum = weight_sum.max(1);
 
         for conn in conns {
             if !conn.connected {
@@ -335,6 +340,14 @@ impl WeakLinkFilter {
                 0
             };
 
+            let weight = u64::from(conn.link_weight.max(1));
+            // Weighted above the lowest connected link. With equal weights no
+            // link is.
+            let preferred = conn.link_weight.max(1) > lowest_weight;
+            let enter_threshold_permille =
+                (ENTER_FAIR_SHARE_NUMERATOR * weight / weight_sum) as u32;
+            let leave_threshold_permille =
+                (LEAVE_FAIR_SHARE_NUMERATOR * weight / weight_sum) as u32;
             let entry = self.state.entry(conn.conn_id).or_default();
             let was_weak = entry.prev_weak;
             let threshold = if was_weak {
@@ -369,6 +382,13 @@ impl WeakLinkFilter {
                 (true, delay_signal.unwrap())
             } else if bps == 0.0 {
                 (true, WeakReason::NoTraffic)
+            } else if preferred {
+                // A low share on a link the operator prefers says the
+                // scheduler has not moved traffic there yet, not that the
+                // link is poor. Flagging it would crush its score and keep
+                // the traffic where it is. Delay, loss and the stall gate
+                // still apply to it.
+                (false, WeakReason::Healthy)
             } else if was_weak && share_permille < leave_threshold_permille {
                 // Stays weak until share clears the leaving threshold.
                 (true, WeakReason::LowShare)
@@ -664,6 +684,50 @@ mod tests {
             .find(|e| e.conn_id == conn_id)
             .expect("link classified");
         (e.weak, e.reason)
+    }
+
+    /// A link the operator weighted down carries the smaller share it was
+    /// asked to; that must not read as starved. Weights 1 and 7 expect it to
+    /// carry 1/8, and 10 % is most of that.
+    #[test]
+    fn a_link_weighted_down_is_measured_against_its_own_share() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(crate::test_helpers::create_test_connections(2));
+        conns[0].bitrate.current_bitrate_bps = 900_000.0;
+        conns[0].set_link_weight(7);
+        set_rtt(&mut conns[0], 50.0);
+        conns[1].bitrate.current_bitrate_bps = 100_000.0;
+        set_rtt(&mut conns[1], 50.0);
+        let id = conns[1].conn_id;
+        let mut filter = WeakLinkFilter::new();
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(!weak, "a link following its weight is not weak: {reason:?}");
+
+        // Unweighted, the same 10 % is below a quarter of an even share.
+        conns[0].set_link_weight(1);
+        let mut filter = WeakLinkFilter::new();
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(weak);
+        assert_eq!(reason, WeakReason::LowShare);
+    }
+
+    /// A link the operator prefers that the scheduler has not moved traffic
+    /// to yet must not be flagged for its low share: the flag would crush its
+    /// score and keep the traffic where it is.
+    #[test]
+    fn a_preferred_link_with_little_traffic_is_not_weak() {
+        let mut conns = starved_pair();
+        conns[1].set_link_weight(7);
+        let id = conns[1].conn_id;
+        let mut filter = WeakLinkFilter::new();
+        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
+        assert!(!weak, "{reason:?}");
+        // The link the operator wants used less is judged as before.
+        let other = conns[0].conn_id;
+        assert_eq!(
+            verdict(&filter.classify(&conns, 0), other),
+            (false, WeakReason::Healthy)
+        );
     }
 
     #[test]

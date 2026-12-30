@@ -198,6 +198,9 @@ mod tests {
         /// start; `None` while it lasts.
         gate_spans: [Vec<(u64, Option<u64>)>; 2],
         t0: u64,
+        /// Payload comes in one burst every this many ms, as an encoder hands
+        /// over a frame at a time. 0 spreads it evenly.
+        burst_ms: u64,
     }
 
     impl Sim {
@@ -250,6 +253,7 @@ mod tests {
                 return_gap: [None; 2],
                 gate_spans: [Vec::new(), Vec::new()],
                 t0: 0,
+                burst_ms: 0,
             }
         }
 
@@ -632,7 +636,8 @@ mod tests {
                     self.housekeeping(now);
                 }
                 sent_acc += rate_pps;
-                while sent_acc >= 1000 {
+                let due = self.burst_ms == 0 || ms % self.burst_ms == 0;
+                while due && sent_acc >= 1000 {
                     sent_acc -= 1000;
                     let seq = self.next_seq;
                     self.next_seq += 1;
@@ -1251,6 +1256,61 @@ mod tests {
             let mut sim = Sim::new([7, 60], 0x5eed_0006 ^ rate);
             let _ = sim.run(rate, 60_000, &[], 0);
             assert_never_held_out(&sim, &format!("{rate} pkt/s"));
+        }
+    }
+
+    // --- Link weights ---
+
+    /// Two equal 3.2 Mbit/s links (about 300 packets/s), a 30 ms round trip
+    /// and a 2 Mbit/s stream (190 packets/s). Weights are as the sender holds
+    /// them after normalising, so 7 and 1 is one link set to "use more".
+    #[test]
+    fn a_heavier_link_carries_its_share_in_every_run() {
+        for burst_ms in [0, 33] {
+            for seed in 0..10 {
+                let shares = |w| {
+                    let mut sim = jittered([30, 30], 0x3e1 ^ seed);
+                    sim.cap_pps = [300, 300];
+                    sim.burst_ms = burst_ms;
+                    for (conn, w) in sim.conns.iter_mut().zip(w) {
+                        conn.set_link_weight(w);
+                    }
+                    sim.run(190, 30_000, &[], 0);
+                    sim.share(0)
+                };
+                let even = shares([1, 1]);
+                let first = shares([7, 1]);
+                let second = shares([1, 7]);
+                assert!((0.45..=0.55).contains(&even), "seed {seed}: {even}");
+                assert!(first >= 0.7, "seed {seed}, bursts {burst_ms}: {first}");
+                assert!(second <= 0.3, "seed {seed}, bursts {burst_ms}: {second}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_heavier_link_that_dies_hands_over_as_fast_as_an_unweighted_one() {
+        for state in [PathState::DeadInbound, PathState::Blackhole] {
+            for rate in [190, 400] {
+                let out = |weights: [u8; 2]| {
+                    let mut sim = jittered([30, 30], 0xdead ^ rate);
+                    sim.cap_pps = [600, 600];
+                    sim.latency_ms = 1_000;
+                    for (conn, w) in sim.conns.iter_mut().zip(weights) {
+                        conn.set_link_weight(w);
+                    }
+                    sim.run(rate, 40_000, &cut_and_heal(state), 0)
+                };
+                let plain = out([1, 1]);
+                let weighted = out([7, 1]);
+                assert_eq!(weighted.receiver_drops, 0, "{state:?} {rate}: {weighted:?}");
+                assert_fed_at_most(&weighted, 1_600, &format!("{state:?} {rate}"));
+                let slack = plain.gated_after_ms.unwrap_or(0) + 200;
+                assert!(
+                    weighted.gated_after_ms.is_some_and(|g| g <= slack),
+                    "{state:?} {rate}: {weighted:?} against {plain:?}"
+                );
+            }
         }
     }
 }

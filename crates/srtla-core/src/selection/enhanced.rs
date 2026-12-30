@@ -152,22 +152,51 @@ fn elect_sole_carrier(
             incumbent = Some(i);
         }
     }
+    let best_rtt = best_measured.map(|(_, rtt)| rtt).unwrap_or(f64::MAX);
+    // Operator weights pick among the links that are about as fast as the
+    // fastest (within the handover margin). An idle link always measures a
+    // lower RTT than the one carrying the stream, so RTT alone would hand the
+    // role to whichever link the operator wanted used least. With equal
+    // weights every link ties here and the fastest wins.
+    let best_measured = best_measured.map(|(fastest, rtt)| {
+        let preferred = conns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| candidate(c))
+            .filter_map(|(i, c)| {
+                let r = c.telemetry(current_time_ms).rtt_ms;
+                (r > 0.0 && r <= rtt * SOLE_CARRIER_MARGIN).then_some((i, c.link_weight, r))
+            })
+            // Heaviest first, then fastest. `min_by` keeps the first of equals,
+            // as the RTT scan above does.
+            .min_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)))
+            .map_or(fastest, |(i, _, _)| i);
+        (preferred, rtt)
+    });
     let best = best_measured
         .map(|(i, _)| i)
         .or(best_unmeasured.map(|(i, _)| i));
-    let best_rtt = best_measured.map(|(_, rtt)| rtt).unwrap_or(f64::MAX);
 
     let keep = match (incumbent, best) {
         (Some(inc), Some(b)) if b != inc => {
             let inc_rtt = conns[inc].telemetry(current_time_ms).rtt_ms;
             let held_for = current_time_ms.saturating_sub(conns[inc].sole_carrier_since_ms);
-            if sole_carrier_handover(
-                inc_rtt,
-                best_rtt,
-                held_for,
-                SOLE_CARRIER_MIN_HOLD_MS,
-                SOLE_CARRIER_MARGIN,
-            ) {
+            let challenger_rtt = conns[b].telemetry(current_time_ms).rtt_ms;
+            // A link the operator weights higher takes the role once the
+            // incumbent has held it, if it is not much slower.
+            let preferred_challenger = conns[b].link_weight > conns[inc].link_weight
+                && held_for >= SOLE_CARRIER_MIN_HOLD_MS
+                && challenger_rtt > 0.0
+                && challenger_rtt <= inc_rtt * SOLE_CARRIER_MARGIN;
+            if preferred_challenger
+                || sole_carrier_handover(
+                    inc_rtt,
+                    best_rtt,
+                    held_for,
+                    SOLE_CARRIER_MIN_HOLD_MS,
+                    SOLE_CARRIER_MARGIN,
+                )
+            {
                 Some(b)
             } else {
                 Some(inc)
@@ -473,6 +502,46 @@ mod tests {
         assert_eq!(elect_sole_carrier(&mut conns, now, true), None);
         assert!(!conns[0].is_sole_carrier() && !conns[1].is_sole_carrier());
         assert!(!conns[0].is_sole_carrier_excluded());
+    }
+
+    #[test]
+    fn the_election_prefers_the_heavier_link_among_similar_rtts() {
+        let now = 100_000;
+        // Equal weights: the fastest link carries, as without weights.
+        let mut conns = two_conns();
+        failing(&mut conns[0], 900.0);
+        failing(&mut conns[1], 1400.0);
+        assert_eq!(elect_sole_carrier(&mut conns, now, false), Some(0));
+
+        // The operator prefers link 1, which is within the margin.
+        let mut conns = two_conns();
+        failing(&mut conns[0], 900.0);
+        failing(&mut conns[1], 1400.0);
+        conns[1].set_link_weight(7);
+        assert_eq!(elect_sole_carrier(&mut conns, now, false), Some(1));
+
+        // Past the margin the faster link carries whatever the weights say.
+        let mut conns = two_conns();
+        failing(&mut conns[0], 900.0);
+        failing(&mut conns[1], 2000.0);
+        conns[1].set_link_weight(7);
+        assert_eq!(elect_sole_carrier(&mut conns, now, false), Some(0));
+    }
+
+    #[test]
+    fn a_heavier_link_takes_the_role_after_the_hold() {
+        let mut conns = two_conns();
+        failing(&mut conns[0], 900.0);
+        failing(&mut conns[1], 1400.0);
+        let now = 100_000;
+        assert_eq!(elect_sole_carrier(&mut conns, now, false), Some(0));
+        conns[1].set_link_weight(7);
+        // Not before the incumbent has held the role for the minimum.
+        assert_eq!(elect_sole_carrier(&mut conns, now + 1_000, false), Some(0));
+        assert_eq!(
+            elect_sole_carrier(&mut conns, now + SOLE_CARRIER_MIN_HOLD_MS, false),
+            Some(1)
+        );
     }
 
     #[test]
