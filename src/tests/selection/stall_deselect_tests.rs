@@ -1499,9 +1499,12 @@ mod tests {
         conns[0].last_ack_or_rtt_sample_ms = now - 1_100;
         let _ = select_connection_idx(&mut conns, None, now, &enhanced());
         assert!(
-            !conns[0].stall_gated,
+            !conns[0].stall_latched(),
             "an echo 100 ms late is jitter, not a dead path"
         );
+        // Fifty sends with no SRTLA ACK on a 7 ms path is a missing-ACK pull,
+        // though: transient, and over at the next proof.
+        assert!(conns[0].is_unacked_pulled());
 
         conns[0].last_ack_or_rtt_sample_ms = now - STALL_UNPROVEN_STALE_FLOOR_MS;
         let _ = select_connection_idx(&mut conns, None, now, &enhanced());
@@ -1642,7 +1645,7 @@ mod tests {
 
         conns[0].last_ack_or_rtt_sample_ms = now - 1_000;
         let _ = select_connection_idx(&mut conns, None, now, &short);
-        assert!(!conns[0].stall_gated);
+        assert!(!conns[0].stall_latched());
 
         conns[0].last_ack_or_rtt_sample_ms = now - STALL_UNPROVEN_STALE_FLOOR_MS;
         let _ = select_connection_idx(&mut conns, None, now, &short);

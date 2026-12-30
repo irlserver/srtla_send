@@ -162,6 +162,10 @@ pub struct LinkStats {
     /// HARQ stalls — rate telemetry, not an alarm; compare against
     /// `stall_gate_events` to tell micro-stalls from real black holes.
     pub silence_pulls: u64,
+    /// How many of those engaged because the link's own SRTLA ACKs stopped
+    /// while it still heard the receiver (a dead uplink): such a link is held
+    /// off unique payload until it proves delivery again.
+    pub unacked_pulls: u64,
     /// Whether this link is the elected sole carrier: every schedulable link
     /// is quality-gated, and this is the one still carrying the payload.
     pub sole_carrier: bool,
@@ -401,6 +405,7 @@ impl SharedStats {
                 stall_gated: t.stall_latched,
                 stall_gate_events: t.stall_gate_events,
                 silence_pulls: t.silence_pulls,
+                unacked_pulls: t.unacked_pulls,
                 weight: conn.link_weight,
                 sole_carrier: t.sole_carrier,
                 sole_carrier_excluded: t.sole_carrier_excluded,

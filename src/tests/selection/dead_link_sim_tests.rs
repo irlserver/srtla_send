@@ -856,6 +856,26 @@ mod tests {
     }
 
     #[test]
+    fn a_path_whose_uplink_dies_stops_getting_payload_within_400_ms() {
+        // The receiver's SRT ACKs keep reaching the sender on the cut link, so
+        // it never goes quiet; what stops is its own SRTLA ACKs. Judged on
+        // those, it is pulled a few of its round trips after the cut instead
+        // of waiting for the unproven-send floor.
+        for rtts in [[7, 7], [7, 25], [40, 40], [60, 25]] {
+            for rate in FIELD_RATES_PPS {
+                let mut sim = Sim::new(rtts, 0x5eed_0011 ^ rate);
+                let out = sim.run(rate, 70_000, &cut_and_heal(PathState::DeadInbound), 0);
+                assert!(
+                    out.gated_after_ms.is_some() || stopped_when_full(&out),
+                    "{rtts:?} {rate} pkt/s: {out:?}"
+                );
+                assert_fed_at_most(&out, 400, &format!("{rtts:?} {rate} pkt/s"));
+                assert_eq!(out.receiver_drops, 0, "{rtts:?} {rate} pkt/s: {out:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_blackholed_path_stops_getting_payload_within_1600_ms() {
         for rate in FIELD_RATES_PPS {
             let mut sim = Sim::new([7, 7], 0x5eed_0002 ^ rate);
@@ -1152,6 +1172,31 @@ mod tests {
                 let mut sim = Sim::new([7, 7], 0x5eed_0005 ^ rate ^ loss_permille as u64);
                 let _ = sim.run(rate, 125_000, &lossy([loss_permille, 0]), 0);
                 assert_never_held_out(&sim, &format!("{loss_permille}‰ at {rate} pkt/s"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_steadily_slower_link_is_never_held_out() {
+        // One link 130 to 150 ms slower than the other, its receiver ACKs up to
+        // 40 ms late, with and without 5 % loss each way: slow is not dead.
+        // The missing-ACK pull waits on each link's own RTT and jitter.
+        for rtts in [[20, 150], [20, 170]] {
+            for ack_jitter_ms in [10, 40] {
+                for loss in [0, 50] {
+                    for rate in [67, 100, 400, 700] {
+                        let mut sim = jittered(rtts, 0x51_0e ^ rate ^ (ack_jitter_ms << 16));
+                        sim.ack_jitter_ms = ack_jitter_ms;
+                        let _ = sim.run(rate, 65_000, &lossy([0, loss]), 0);
+                        assert_never_held_out(
+                            &sim,
+                            &format!(
+                                "{rtts:?} ms, ACKs up to {ack_jitter_ms} ms late, {loss}‰ at \
+                                 {rate} pkt/s"
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
