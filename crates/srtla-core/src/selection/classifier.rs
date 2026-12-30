@@ -241,7 +241,6 @@ impl WeakLinkFilter {
         let mut longest_rtt_ms: u32 = 0;
         let mut connected_count: usize = 0;
         let mut weight_sum: u64 = 0;
-        let mut lowest_weight: u8 = u8::MAX;
 
         for conn in conns {
             if !conn.connected {
@@ -250,7 +249,7 @@ impl WeakLinkFilter {
             let t = conn.telemetry(0);
             connected_count += 1;
             weight_sum += u64::from(conn.link_weight.max(1));
-            lowest_weight = lowest_weight.min(conn.link_weight.max(1));
+
             total_bps += t.bitrate_bps.max(0.0);
             let rtt_ms = t.rtt_ms as u32;
             if rtt_ms > longest_rtt_ms {
@@ -341,9 +340,14 @@ impl WeakLinkFilter {
             };
 
             let weight = u64::from(conn.link_weight.max(1));
-            // Weighted above the lowest connected link. With equal weights no
-            // link is.
-            let preferred = conn.link_weight.max(1) > lowest_weight;
+            // The share is of what the scheduler sent. A link with room on its
+            // path (less than half its in-flight cap in use) carries little
+            // because nothing was put on it, not because it cannot carry
+            // more, so its share says nothing about the link. Flagging it
+            // would crush its score and keep it idle: the second link to
+            // register would never be used. A link that is given work and
+            // still carries little fills its path, and is judged then.
+            let has_room = conn.packets_on_path().saturating_mul(2) < conn.in_flight_cap();
             let enter_threshold_permille =
                 (ENTER_FAIR_SHARE_NUMERATOR * weight / weight_sum) as u32;
             let leave_threshold_permille =
@@ -380,15 +384,10 @@ impl WeakLinkFilter {
                 // Sustained: keep it rankable (the gate crushes score but
                 // never removes), so this only de-prioritises.
                 (true, delay_signal.unwrap())
+            } else if has_room {
+                (false, WeakReason::Healthy)
             } else if bps == 0.0 {
                 (true, WeakReason::NoTraffic)
-            } else if preferred {
-                // A low share on a link the operator prefers says the
-                // scheduler has not moved traffic there yet, not that the
-                // link is poor. Flagging it would crush its score and keep
-                // the traffic where it is. Delay, loss and the stall gate
-                // still apply to it.
-                (false, WeakReason::Healthy)
             } else if was_weak && share_permille < leave_threshold_permille {
                 // Stays weak until share clears the leaving threshold.
                 (true, WeakReason::LowShare)
@@ -665,8 +664,9 @@ mod tests {
     }
 
     /// One healthy link carrying the stream plus one starved link. The starved
-    /// link's share sits far below the entering threshold, so it is share-weak
-    /// every tick and eventually earns a probation re-test.
+    /// link is given work (its path is full) and still carries a share far
+    /// below the entering threshold, so it is share-weak every tick and
+    /// eventually earns a probation re-test.
     fn starved_pair() -> smallvec::SmallVec<SrtlaConnection, 4> {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut conns = rt.block_on(crate::test_helpers::create_test_connections(2));
@@ -674,7 +674,34 @@ mod tests {
         set_rtt(&mut conns[0], 50.0);
         conns[1].bitrate.current_bitrate_bps = 10_000.0;
         set_rtt(&mut conns[1], 50.0);
+        let full = conns[1].in_flight_cap();
+        crate::test_helpers::fill_path(&mut conns[1], full);
         conns
+    }
+
+    /// A link the scheduler has not put work on yet carries a low share
+    /// because of that, not because it is poor. Flagging it would keep it
+    /// unused.
+    #[test]
+    fn an_idle_link_with_room_is_not_weak() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conns = rt.block_on(crate::test_helpers::create_test_connections(2));
+        conns[0].bitrate.current_bitrate_bps = 1_000_000.0;
+        set_rtt(&mut conns[0], 50.0);
+        set_rtt(&mut conns[1], 50.0);
+        let id = conns[1].conn_id;
+        let mut filter = WeakLinkFilter::new();
+        assert_eq!(
+            verdict(&filter.classify(&conns, 0), id),
+            (false, WeakReason::Healthy)
+        );
+        // Given work it cannot carry, the same link is weak.
+        let full = conns[1].in_flight_cap();
+        crate::test_helpers::fill_path(&mut conns[1], full);
+        assert_eq!(
+            verdict(&filter.classify(&conns, 0), id),
+            (true, WeakReason::NoTraffic)
+        );
     }
 
     fn verdict(result: &ClassificationResult, conn_id: u64) -> (bool, WeakReason) {
@@ -698,6 +725,8 @@ mod tests {
         set_rtt(&mut conns[0], 50.0);
         conns[1].bitrate.current_bitrate_bps = 100_000.0;
         set_rtt(&mut conns[1], 50.0);
+        let full = conns[1].in_flight_cap();
+        crate::test_helpers::fill_path(&mut conns[1], full);
         let id = conns[1].conn_id;
         let mut filter = WeakLinkFilter::new();
         let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
@@ -709,25 +738,6 @@ mod tests {
         let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
         assert!(weak);
         assert_eq!(reason, WeakReason::LowShare);
-    }
-
-    /// A link the operator prefers that the scheduler has not moved traffic
-    /// to yet must not be flagged for its low share: the flag would crush its
-    /// score and keep the traffic where it is.
-    #[test]
-    fn a_preferred_link_with_little_traffic_is_not_weak() {
-        let mut conns = starved_pair();
-        conns[1].set_link_weight(7);
-        let id = conns[1].conn_id;
-        let mut filter = WeakLinkFilter::new();
-        let (weak, reason) = verdict(&filter.classify(&conns, 0), id);
-        assert!(!weak, "{reason:?}");
-        // The link the operator wants used less is judged as before.
-        let other = conns[0].conn_id;
-        assert_eq!(
-            verdict(&filter.classify(&conns, 0), other),
-            (false, WeakReason::Healthy)
-        );
     }
 
     #[test]

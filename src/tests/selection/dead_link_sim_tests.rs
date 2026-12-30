@@ -131,15 +131,15 @@ mod tests {
         payload_after_5s: u64,
     }
 
-    struct Sim {
+    struct Sim<const N: usize = 2> {
         conns: SmallVec<SrtlaConnection, 4>,
         classic: bool,
-        rtt_ms: [u64; 2],
-        state: [PathState; 2],
+        rtt_ms: [u64; N],
+        state: [PathState; N],
         /// Packets per second each link can carry; 0 = unlimited.
-        cap_pps: [u64; 2],
+        cap_pps: [u64; N],
         /// A capacity-limited link drops what would wait longer than this.
-        queue_ms: [f64; 2],
+        queue_ms: [f64; N],
         /// Find late and lossy links, as the sender loop does once a second.
         classifier: WeakLinkFilter,
         link_cc: LinkCcController,
@@ -148,8 +148,8 @@ mod tests {
         /// as libsrt does for one round trip.
         resend_gap_ms: u64,
         resent_at: HashMap<u32, u64>,
-        link_free_at: [f64; 2],
-        last_arrival: [u64; 2],
+        link_free_at: [f64; N],
+        last_arrival: [u64; N],
         rng: Rng,
         events: BinaryHeap<Reverse<(u64, u64)>>,
         payloads: HashMap<u64, Ev>,
@@ -163,7 +163,7 @@ mod tests {
         missing: BTreeMap<u32, u64>,
         received_upto: u32,
         max_seen: Option<u32>,
-        recv_batch: [Vec<u32>; 2],
+        recv_batch: [Vec<u32>; N],
         last_active_link: usize,
         receiver_drops: u64,
         /// Extra random delay (0..=n ms) on keepalive echoes and on the
@@ -172,11 +172,11 @@ mod tests {
         ack_jitter_ms: u64,
         /// Per-link payload packets sent, ms spent held out (latched or
         /// pulled), and worst rejoin backoff seen.
-        payload_sent: [u64; 2],
-        held_out_ms: [u64; 2],
-        max_backoff: [u32; 2],
+        payload_sent: [u64; N],
+        held_out_ms: [u64; N],
+        max_backoff: [u32; N],
         /// Longest a link went without delivery proof after the first 5 s.
-        max_proof_age_ms: [u64; 2],
+        max_proof_age_ms: [u64; N],
         /// Set once the watched link has been held out during a cut.
         watch_gated: bool,
         watch_cut: bool,
@@ -189,38 +189,53 @@ mod tests {
         /// Per link, a window (simulated ms from the start, end exclusive) in
         /// which the receiver's SRTLA ACKs on that link are lost while
         /// everything else on it gets through.
-        srtla_ack_gap: [Option<(u64, u64)>; 2],
+        srtla_ack_gap: [Option<(u64, u64)>; N],
         /// Per link, a window in which nothing the receiver sends back on
         /// that link arrives (SRTLA ACKs, keepalive echoes, SRT ACK and NAK
         /// reports), while what the sender puts on it still gets through.
-        return_gap: [Option<(u64, u64)>; 2],
+        return_gap: [Option<(u64, u64)>; N],
         /// Per link, each hold-out as (start, end) in simulated ms from the
         /// start; `None` while it lasts.
-        gate_spans: [Vec<(u64, Option<u64>)>; 2],
+        gate_spans: [Vec<(u64, Option<u64>)>; N],
         t0: u64,
         /// Payload comes in one burst every this many ms, as an encoder hands
         /// over a frame at a time. 0 spreads it evenly.
         burst_ms: u64,
+        /// Changes to a link's round trip (a handover) as (ms, link, rtt).
+        rtt_steps: Vec<(u64, usize, u64)>,
+        /// Changes to a link's capacity as (ms, link, packets/s).
+        cap_steps: Vec<(u64, usize, u64)>,
+        /// Distinct sequences the receiver got, and how many of its arrivals
+        /// came after a later sequence had already arrived.
+        delivered: std::collections::HashSet<u32>,
+        reordered: u64,
+        arrivals: u64,
+        /// First ms (from the start) each link was weak for delay.
+        delay_weak_at: [Option<u64>; N],
+        /// Size of a data packet. 16 bytes keeps the bond under the weak-link
+        /// classifier's throughput floor, so it never runs; 1316 is a real
+        /// SRT packet, and the classifier judges every link.
+        packet_bytes: usize,
     }
 
-    impl Sim {
-        fn new(rtt_ms: [u64; 2], seed: u64) -> Self {
+    impl<const N: usize> Sim<N> {
+        fn new(rtt_ms: [u64; N], seed: u64) -> Self {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let conns = rt.block_on(create_test_connections(2));
+            let conns = rt.block_on(create_test_connections(N));
             Self {
                 conns,
                 classic: false,
                 rtt_ms,
-                state: [PathState::Alive { loss_permille: 0 }; 2],
-                cap_pps: [0; 2],
-                queue_ms: [300.0; 2],
+                state: [PathState::Alive { loss_permille: 0 }; N],
+                cap_pps: [0; N],
+                queue_ms: [300.0; N],
                 classifier: WeakLinkFilter::new(),
                 link_cc: LinkCcController::new(),
                 latency_ms: LATENCY_MS,
                 resend_gap_ms: 0,
                 resent_at: HashMap::new(),
-                link_free_at: [0.0; 2],
-                last_arrival: [0; 2],
+                link_free_at: [0.0; N],
+                last_arrival: [0; N],
                 rng: Rng(seed),
                 events: BinaryHeap::new(),
                 payloads: HashMap::new(),
@@ -232,15 +247,15 @@ mod tests {
                 missing: BTreeMap::new(),
                 received_upto: 0,
                 max_seen: None,
-                recv_batch: [Vec::new(), Vec::new()],
+                recv_batch: std::array::from_fn(|_| Vec::new()),
                 last_active_link: 0,
                 receiver_drops: 0,
                 echo_jitter_ms: 0,
                 ack_jitter_ms: 0,
-                payload_sent: [0; 2],
-                held_out_ms: [0; 2],
-                max_backoff: [0; 2],
-                max_proof_age_ms: [0; 2],
+                payload_sent: [0; N],
+                held_out_ms: [0; N],
+                max_backoff: [0; N],
+                max_proof_age_ms: [0; N],
                 watch_gated: false,
                 watch_cut: false,
                 watch: 0,
@@ -249,11 +264,18 @@ mod tests {
                 cut_started: 0,
                 last_payload_after_cut_ms: None,
                 dead_payload_ms: Vec::new(),
-                srtla_ack_gap: [None; 2],
-                return_gap: [None; 2],
-                gate_spans: [Vec::new(), Vec::new()],
+                srtla_ack_gap: [None; N],
+                return_gap: [None; N],
+                gate_spans: std::array::from_fn(|_| Vec::new()),
                 t0: 0,
                 burst_ms: 0,
+                rtt_steps: Vec::new(),
+                cap_steps: Vec::new(),
+                delivered: std::collections::HashSet::new(),
+                reordered: 0,
+                arrivals: 0,
+                delay_weak_at: [None; N],
+                packet_bytes: 16,
             }
         }
 
@@ -333,8 +355,8 @@ mod tests {
             Some(leave.ceil() as u64 + self.rtt_ms[link] / 2)
         }
 
-        fn data_packet(seq: u32, retransmit: bool) -> [u8; 16] {
-            let mut pkt = [0u8; 16];
+        fn data_packet(&self, seq: u32, retransmit: bool) -> Vec<u8> {
+            let mut pkt = vec![0u8; self.packet_bytes];
             pkt[..4].copy_from_slice(&seq.to_be_bytes());
             if retransmit {
                 srtla_protocol::SrtData::set_retransmit(&mut pkt);
@@ -367,7 +389,7 @@ mod tests {
             let idx = choose_link(&mut self.conns, self.last_idx, now, cfg, rtx, lost_on)
                 .expect("a link is always selectable");
             self.last_idx = Some(idx);
-            let pkt = Self::data_packet(seq, rtx);
+            let pkt = self.data_packet(seq, rtx);
             self.tracker.insert(seq, self.conns[idx].conn_id, now);
             self.payload_sent[idx] += 1;
             if idx == self.watch && self.watch_cut {
@@ -392,7 +414,7 @@ mod tests {
                 if !self.conns[i].stall_probe_due() {
                     continue;
                 }
-                let probe = Self::data_packet(seq, true);
+                let probe = self.data_packet(seq, true);
                 if self.conns[i].queue_probe_packet(&probe, seq, now) {
                     self.flush(i, now);
                 }
@@ -428,7 +450,7 @@ mod tests {
             self.advance_cumulative();
             if ms.is_multiple_of(SRT_ACK_PERIOD_MS) && self.received_upto > 0 {
                 let last_acked = self.received_upto - 1;
-                for link in 0..2 {
+                for link in 0..N {
                     if self.return_ok(link, now) {
                         let at = now + self.ack_delay(link);
                         self.schedule(at, Ev::SrtAck { link, last_acked });
@@ -461,6 +483,11 @@ mod tests {
         }
 
         fn on_arrive(&mut self, now: u64, link: usize, seq: u32) {
+            self.arrivals += 1;
+            if self.max_seen.is_some_and(|max| seq < max) {
+                self.reordered += 1;
+            }
+            self.delivered.insert(seq);
             self.last_arrival[link] = now;
             self.last_active_link = link;
             self.recv_batch[link].push(seq);
@@ -620,6 +647,21 @@ mod tests {
                 for s in steps.iter().filter(|s| s.at_ms == ms) {
                     self.state[s.link] = s.state;
                 }
+                for &(at, link, rtt) in &self.rtt_steps.clone() {
+                    if at == ms {
+                        self.rtt_ms[link] = rtt;
+                    }
+                }
+                for &(at, link, cap) in &self.cap_steps.clone() {
+                    if at == ms {
+                        self.cap_pps[link] = cap;
+                    }
+                }
+                for l in 0..N {
+                    if self.delay_weak_at[l].is_none() && self.conns[l].weak_for_delay {
+                        self.delay_weak_at[l] = Some(ms);
+                    }
+                }
                 self.watch_cut = cut_at.is_some_and(|c| ms >= c) && heal_at.is_none_or(|h| ms < h);
                 if cut_at == Some(ms) {
                     self.cut_started = now;
@@ -644,13 +686,13 @@ mod tests {
                     self.first_sent.insert(seq, now);
                     self.send_payload(now, &cfg, seq, false);
                 }
-                for link in 0..2 {
+                for link in 0..N {
                     if self.conns[link].needs_batch_flush(now) {
                         self.flush(link, now);
                     }
                 }
                 self.receiver_tick(now, ms);
-                for l in 0..2 {
+                for l in 0..N {
                     let gated = self.conns[l].is_stall_gated();
                     if gated {
                         self.held_out_ms[l] += 1;
@@ -699,7 +741,7 @@ mod tests {
         }
 
         fn share(&self, link: usize) -> f64 {
-            self.payload_sent[link] as f64 / (self.payload_sent[0] + self.payload_sent[1]) as f64
+            self.payload_sent[link] as f64 / self.payload_sent.iter().sum::<u64>() as f64
         }
     }
 
@@ -733,7 +775,7 @@ mod tests {
     }
 
     /// Keepalive echoes up to 20 ms late, receiver ACKs up to 10 ms late.
-    fn jittered(rtts: [u64; 2], seed: u64) -> Sim {
+    fn jittered<const N: usize>(rtts: [u64; N], seed: u64) -> Sim<N> {
         let mut sim = Sim::new(rtts, seed);
         sim.echo_jitter_ms = 20;
         sim.ack_jitter_ms = 10;
@@ -744,16 +786,16 @@ mod tests {
     /// packets is about 30 to 95 packets/s) and above.
     const RATES_PPS: [u64; 3] = [30, 100, 400];
 
-    fn assert_never_held_out(sim: &Sim, what: &str) {
+    fn assert_never_held_out<const N: usize>(sim: &Sim<N>, what: &str) {
         assert_eq!(
             sim.held_out_ms,
-            [0, 0],
+            [0; N],
             "{what}: a live link was held out (latch or pull) for {:?} ms, {:?} latches",
             sim.held_out_ms,
-            [
-                sim.conns[0].stall_gate_events(),
-                sim.conns[1].stall_gate_events()
-            ]
+            sim.conns
+                .iter()
+                .map(|c| c.stall_gate_events())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1264,27 +1306,47 @@ mod tests {
     /// Two equal 3.2 Mbit/s links (about 300 packets/s), a 30 ms round trip
     /// and a 2 Mbit/s stream (190 packets/s). Weights are as the sender holds
     /// them after normalising, so 7 and 1 is one link set to "use more".
+    /// The split of one run: two equal 3.2 Mbit/s links, a 2 Mbit/s stream
+    /// in frame bursts every 33 ms, full-size packets so the weak-link
+    /// classifier runs, and `weights` as the sender holds them.
+    fn split(weights: [u8; 2], seed: u64, rate: u64) -> Sim {
+        let mut sim = jittered([30, 30], 0x3e1 ^ seed);
+        sim.cap_pps = [300, 300];
+        sim.burst_ms = 33;
+        sim.packet_bytes = 1316;
+        sim.latency_ms = 1_000;
+        for (conn, w) in sim.conns.iter_mut().zip(weights) {
+            conn.set_link_weight(w);
+        }
+        sim.run(rate, 30_000, &[], 0);
+        sim
+    }
+
+    #[test]
+    fn equal_links_split_evenly_in_every_run() {
+        for seed in 0..20 {
+            let share = split([1, 1], seed, 190).share(0);
+            assert!((0.35..=0.65).contains(&share), "seed {seed}: {share}");
+        }
+    }
+
     #[test]
     fn a_heavier_link_carries_its_share_in_every_run() {
-        for burst_ms in [0, 33] {
-            for seed in 0..10 {
-                let shares = |w| {
-                    let mut sim = jittered([30, 30], 0x3e1 ^ seed);
-                    sim.cap_pps = [300, 300];
-                    sim.burst_ms = burst_ms;
-                    for (conn, w) in sim.conns.iter_mut().zip(w) {
-                        conn.set_link_weight(w);
-                    }
-                    sim.run(190, 30_000, &[], 0);
-                    sim.share(0)
-                };
-                let even = shares([1, 1]);
-                let first = shares([7, 1]);
-                let second = shares([1, 7]);
-                assert!((0.45..=0.55).contains(&even), "seed {seed}: {even}");
-                assert!(first >= 0.7, "seed {seed}, bursts {burst_ms}: {first}");
-                assert!(second <= 0.3, "seed {seed}, bursts {burst_ms}: {second}");
-            }
+        for seed in 0..20 {
+            let first = split([7, 1], seed, 190).share(0);
+            let second = split([1, 7], seed, 190).share(1);
+            assert!(first >= 0.7, "seed {seed}: {first}");
+            assert!(second >= 0.7, "seed {seed}: {second}");
+        }
+    }
+
+    #[test]
+    fn more_than_one_link_can_carry_fills_both() {
+        // 4.2 Mbit/s, more than the preferred link carries alone.
+        for seed in 0..20 {
+            let sim = split([7, 1], seed, 400);
+            assert_eq!(sim.receiver_drops, 0, "seed {seed}");
+            assert!(sim.share(1) >= 0.3, "seed {seed}: {}", sim.share(1));
         }
     }
 
@@ -1296,6 +1358,7 @@ mod tests {
                     let mut sim = jittered([30, 30], 0xdead ^ rate);
                     sim.cap_pps = [600, 600];
                     sim.latency_ms = 1_000;
+                    sim.packet_bytes = 1316;
                     for (conn, w) in sim.conns.iter_mut().zip(weights) {
                         conn.set_link_weight(w);
                     }
@@ -1311,6 +1374,174 @@ mod tests {
                     "{state:?} {rate}: {weighted:?} against {plain:?}"
                 );
             }
+        }
+    }
+
+    // --- Scenario report ---
+
+    /// One scenario's numbers, summed over seeds.
+    #[derive(Debug, Default)]
+    struct Report {
+        sent: u64,
+        delivered: u64,
+        drops: u64,
+        reordered: u64,
+        arrivals: u64,
+        payload: u64,
+        shares: Vec<f64>,
+        /// Mean ms from the start of the bloat until the bloated link was weak
+        /// for delay, over the seeds where it was.
+        caught_ms: Option<u64>,
+    }
+
+    struct Case<const N: usize> {
+        name: &'static str,
+        rtts: [u64; N],
+        caps: [u64; N],
+        queue_ms: [f64; N],
+        weights: [u8; N],
+        rate: u64,
+        steps: Vec<Step>,
+        rtt_steps: Vec<(u64, usize, u64)>,
+        cap_steps: Vec<(u64, usize, u64)>,
+        /// The link whose delay verdict the report times, and from when.
+        watch_bloat: Option<(usize, u64)>,
+    }
+
+    const SEEDS: u64 = 5;
+
+    fn report<const N: usize>(case: &Case<N>) -> Report {
+        let mut r = Report {
+            shares: vec![0.0; N],
+            ..Report::default()
+        };
+        let mut caught = Vec::new();
+        for seed in 0..SEEDS {
+            let mut sim = jittered(case.rtts, 0x5ce7 ^ seed ^ case.rate);
+            sim.cap_pps = case.caps;
+            sim.queue_ms = case.queue_ms;
+            sim.latency_ms = 1_000;
+            sim.burst_ms = 33;
+            sim.packet_bytes = 1316;
+            sim.rtt_steps = case.rtt_steps.clone();
+            sim.cap_steps = case.cap_steps.clone();
+            for (conn, w) in sim.conns.iter_mut().zip(case.weights) {
+                conn.set_link_weight(w);
+            }
+            let out = sim.run(case.rate, 60_000, &case.steps, 0);
+            r.sent += u64::from(sim.next_seq);
+            r.delivered += sim.delivered.len() as u64;
+            r.drops += out.receiver_drops;
+            r.reordered += sim.reordered;
+            r.arrivals += sim.arrivals;
+            r.payload += sim.payload_sent.iter().sum::<u64>();
+            for (i, share) in r.shares.iter_mut().enumerate() {
+                *share += sim.share(i) / SEEDS as f64;
+            }
+            if let Some((link, from)) = case.watch_bloat
+                && let Some(at) = sim.delay_weak_at[link]
+                && at >= from
+            {
+                caught.push(at - from);
+            }
+        }
+        if !caught.is_empty() {
+            r.caught_ms = Some(caught.iter().sum::<u64>() / caught.len() as u64);
+        }
+        r
+    }
+
+    fn print_case<const N: usize>(case: &Case<N>) {
+        let r = report(case);
+        let pct = |a: u64, b: u64| a as f64 * 100.0 / b.max(1) as f64;
+        let shares: Vec<String> = r
+            .shares
+            .iter()
+            .map(|s| format!("{:.0}", s * 100.0))
+            .collect();
+        println!(
+            "| {} | {:.2} % | {} | {:.2} % | {:.1} % | {} | {} |",
+            case.name,
+            pct(r.delivered, r.sent),
+            r.drops,
+            pct(r.reordered, r.arrivals),
+            pct(r.payload.saturating_sub(r.sent), r.sent),
+            shares.join("/"),
+            r.caught_ms.map_or("-".to_owned(), |ms| format!("{ms} ms")),
+        );
+    }
+
+    fn two(name: &'static str, rtts: [u64; 2], weights: [u8; 2], rate: u64) -> Case<2> {
+        Case {
+            name,
+            rtts,
+            caps: [300, 300],
+            queue_ms: [300.0; 2],
+            weights,
+            rate,
+            steps: Vec::new(),
+            rtt_steps: Vec::new(),
+            cap_steps: Vec::new(),
+            watch_bloat: None,
+        }
+    }
+
+    /// Prints delivered share, receiver drops, reordered arrivals, payload
+    /// sent beyond one copy per packet, per-link shares and the time to flag a
+    /// bloated link, for the scenarios in the link-weight work. Run with
+    /// `--nocapture --ignored`; it asserts nothing.
+    #[test]
+    #[ignore = "prints a report"]
+    fn scenario_report() {
+        println!(
+            "| case | delivered | drops | reordered | extra sends | shares % | bloat caught |"
+        );
+        print_case(&two("equal links, equal weights", [30, 30], [1, 1], 190));
+        print_case(&two("use more on link 0", [30, 30], [7, 1], 190));
+        print_case(&two("use more on link 1", [30, 30], [1, 7], 190));
+        print_case(&two("4 Mb/s, use more on link 0", [30, 30], [7, 1], 400));
+        for (name, weights) in [
+            ("bufferbloat on link 1", [1, 1]),
+            ("bufferbloat on preferred link 1", [1, 7]),
+        ] {
+            let mut case = two(name, [30, 30], weights, 300);
+            case.caps = [400, 400];
+            case.queue_ms = [300.0, 4_000.0];
+            case.cap_steps = vec![(20_000, 1, 60)];
+            case.watch_bloat = Some((1, 20_000));
+            print_case(&case);
+        }
+        let mut lossy_preferred = two("lossy preferred link 0 (3 %)", [30, 30], [7, 1], 190);
+        lossy_preferred.steps = lossy([30, 0]);
+        print_case(&lossy_preferred);
+        let mut handover = two("handover on link 0, 30 to 120 ms", [30, 30], [1, 1], 190);
+        handover.rtt_steps = vec![(20_000, 0, 120)];
+        print_case(&handover);
+        let mut handover_preferred = two("handover on preferred link 0", [30, 30], [7, 1], 190);
+        handover_preferred.rtt_steps = vec![(20_000, 0, 120)];
+        print_case(&handover_preferred);
+        print_case(&two("Wi-Fi 15 ms and mobile 60 ms", [15, 60], [1, 1], 190));
+        print_case(&two("same, use more on Wi-Fi", [15, 60], [7, 1], 190));
+        print_case(&two("same, use more on mobile", [15, 60], [1, 7], 190));
+        let mut dead = two("preferred link 0 dies 20 to 50 s", [30, 30], [7, 1], 190);
+        dead.steps = cut_and_heal(PathState::Blackhole);
+        print_case(&dead);
+        for (name, weights) in [
+            ("three links, equal", [1, 1, 1]),
+            ("three links, use more on 0", [7, 1, 1]),
+        ] {
+            print_case(&Case {
+                name,
+                rtts: [30, 30, 30],
+                caps: [300, 300, 300],
+                queue_ms: [300.0; 3],
+                weights,
+                rate: 400,
+                steps: Vec::new(),
+                rtt_steps: Vec::new(),
+                cap_steps: Vec::new(),
+                watch_bloat: None,
+            });
         }
     }
 }

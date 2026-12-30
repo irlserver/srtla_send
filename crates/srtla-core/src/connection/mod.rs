@@ -4,6 +4,7 @@ mod bitrate;
 mod congestion;
 mod delivery;
 mod incoming;
+mod queue_delay;
 mod reconnection;
 mod rtt;
 mod stall_gate;
@@ -192,6 +193,10 @@ const IN_FLIGHT_CAP_MIN_RTT_MS: f64 = 25.0;
 /// the burst onto a link that comes back.
 pub const IN_FLIGHT_CAP_MIN_PACKETS: i32 = 16;
 
+/// Sequences whose batch-queue wait a link remembers. Above any in-flight
+/// count the cap allows.
+pub(crate) const FLUSH_WAIT_SLOTS: usize = 4096;
+
 /// One outstanding duplicate probe.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeRecord {
@@ -314,6 +319,10 @@ pub struct SrtlaConnection {
     pub probe_log: FxHashMap<i32, ProbeRecord>,
     #[cfg(not(feature = "test-internals"))]
     pub(crate) probe_log: FxHashMap<i32, ProbeRecord>,
+    /// How long each recently sent sequence waited in the batch queue before
+    /// it went on the wire, by `seq % FLUSH_WAIT_SLOTS`. See
+    /// [`Self::flush_wait_ms`].
+    pub(crate) flush_waits: Box<[(i32, u16)]>,
     /// Enhanced mode first-send NAKs that wait for this link's SRTLA ACKs to
     /// say whether the packet was lost or only reordered across links. They
     /// leave in-flight accounting at the NAK and are charged to the congestion
@@ -559,6 +568,7 @@ impl SrtlaConnection {
             in_flight_packets: 0,
             packet_log: FxHashMap::with_capacity_and_hasher(PKT_LOG_SIZE, Default::default()),
             probe_log: FxHashMap::default(),
+            flush_waits: vec![(NO_ACK_YET, 0); FLUSH_WAIT_SLOTS].into_boxed_slice(),
             pending_naks: FxHashMap::default(),
             highest_acked_seq: NO_ACK_YET,
             last_received: None,
@@ -893,12 +903,24 @@ impl SrtlaConnection {
                 // Probes are queued without a sequence, but they fill the path too.
                 if let Some(seq) = SrtData::sequence_number(data) {
                     self.delivery.on_send(seq, now);
+                    let wait = u16::try_from(now.saturating_sub(send_time_ms)).unwrap_or(u16::MAX);
+                    self.flush_waits[seq as usize % FLUSH_WAIT_SLOTS] = (seq as i32, wait);
                 }
             }
             queue.finish_flush(sent, now);
         }
         self.batch_sender = queue;
         result.map(|_| ())
+    }
+
+    /// How long `seq` waited in this link's batch queue before it was sent,
+    /// 0 when it is no longer remembered. Kept for the last
+    /// [`FLUSH_WAIT_SLOTS`] sequences, enough for every packet still in flight.
+    pub fn flush_wait_ms(&self, seq: i32) -> u64 {
+        match self.flush_waits[seq as u32 as usize % FLUSH_WAIT_SLOTS] {
+            (s, wait) if s == seq => u64::from(wait),
+            _ => 0,
+        }
     }
 
     fn register_sent_payload(&mut self, data: &[u8], seq: i32, send_time_ms: u64) {

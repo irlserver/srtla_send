@@ -1,6 +1,7 @@
 use srtla_protocol::Keepalive;
 use tracing::debug;
 
+use crate::connection::queue_delay::QueueDelayDetector;
 use crate::ewma::Ewma;
 use crate::kalman::{KalmanConfig, KalmanFilter};
 use crate::windowed_min::WindowedMin;
@@ -16,25 +17,6 @@ const SLOW_WINDOW_MS: u64 = 30_000;
 /// a clock jump or a packet-log entry that outlived its send, not a path
 /// measurement, and folding it in would poison the estimator for minutes.
 const MAX_PLAUSIBLE_RTT_MS: u64 = 10_000;
-
-/// EWMA weight for the mean-absolute-successive-difference (MASD) of
-/// RTT. MASD is the average step size between consecutive samples; it
-/// measures jitter without being fooled by a slow standing-queue ramp
-/// (a steady climb has small successive steps). A small alpha averages
-/// over roughly the fast window.
-const RTT_MASD_ALPHA: f64 = 0.1;
-
-/// Queue-building trips when the delay gradient (recent floor lifted
-/// above the long-term floor) exceeds this many MASD units. A genuine
-/// standing queue lifts the short-window minimum while MASD stays low,
-/// so the ratio crosses; pure jitter lifts MASD in step with any
-/// gradient, so it does not.
-const GRAD_TRIP_SIGMA: f64 = 3.0;
-
-/// Floor on the queue-building trip threshold as a fraction of the
-/// link's own minimum RTT, so a near-zero MASD on a very clean link
-/// still needs a meaningful absolute gradient (5% of baseline) to trip.
-const GRAD_TRIP_FLOOR_FRACTION: f64 = 0.05;
 
 fn plausible_round_trip(sent_ms: u64, now_ms: u64) -> Option<u64> {
     let rtt = now_ms.saturating_sub(sent_ms);
@@ -80,12 +62,15 @@ pub struct RttTracker {
     pub rtt_min_fast_ms: f64,
     /// Minimum over the last [`SLOW_WINDOW_MS`] only. The long-term floor.
     pub rtt_min_slow_ms: f64,
-    /// Mean absolute successive difference of RTT (ms): the jitter-immune
-    /// queue-build detector compares the floor gradient against it.
+    /// How much the floor of the data-packet round trips wanders without a
+    /// queue (ms), as the queue-build detector measures it.
     pub rtt_masd_ms: f64,
     pub estimated_rtt_ms: f64,
     rtt_min_fast_window: WindowedMin,
     rtt_min_slow_window: WindowedMin,
+    /// The queue-build detector, fed data-packet round trips only. See
+    /// [`Self::record_data_round_trip`].
+    queue_delay: QueueDelayDetector,
 }
 
 impl Default for RttTracker {
@@ -105,6 +90,7 @@ impl Default for RttTracker {
             estimated_rtt_ms: 0.0,
             rtt_min_fast_window: WindowedMin::new(FAST_WINDOW_MS),
             rtt_min_slow_window: WindowedMin::new(SLOW_WINDOW_MS),
+            queue_delay: QueueDelayDetector::default(),
         }
     }
 }
@@ -127,6 +113,7 @@ impl RttTracker {
         self.waiting_for_keepalive_response = false;
         self.rtt_min_fast_window.reset();
         self.rtt_min_slow_window.reset();
+        self.queue_delay.reset();
     }
 
     /// Fold one round trip into the smoothed RTT, rejecting samples that
@@ -146,6 +133,30 @@ impl RttTracker {
     pub fn record_round_trip(&mut self, sent_ms: u64, now_ms: u64) -> Option<u64> {
         let rtt = plausible_round_trip(sent_ms, now_ms)?;
         self.update_estimate(rtt, now_ms);
+        Some(rtt)
+    }
+
+    /// [`Self::record_round_trip`] for a data packet's round trip (an SRT or
+    /// SRTLA ACK, or a probe's), which also feeds the queue-build detector.
+    ///
+    /// A data packet is stamped when it is queued for the batch flush, so its
+    /// round trip includes this sender's own wait for the flush. That wait
+    /// belongs in the smoothed RTT (the in-flight cap and the timeouts count
+    /// from the queue), but not in the queue detector: under frame bursts
+    /// every packet waits for the flush timer, and a link that goes from
+    /// light to heavy load would see its floor rise with no queue anywhere.
+    /// `local_wait_ms` is that wait; the detector gets the round trip
+    /// without it (see [`QueueDelayDetector`]).
+    pub fn record_data_round_trip(
+        &mut self,
+        sent_ms: u64,
+        now_ms: u64,
+        local_wait_ms: u64,
+    ) -> Option<u64> {
+        let rtt = self.record_round_trip(sent_ms, now_ms)?;
+        let path_ms = rtt.saturating_sub(local_wait_ms).max(1);
+        self.queue_delay.record(now_ms, path_ms as f64);
+        self.rtt_masd_ms = self.queue_delay.jitter_ms();
         Some(rtt)
     }
 
@@ -173,12 +184,6 @@ impl RttTracker {
         // Track RTT change rate
         let delta_rtt = current_rtt - self.prev_rtt_ms;
         self.rtt_avg_delta.update(delta_rtt);
-        // Mean absolute successive difference (jitter magnitude). A slow
-        // standing-queue ramp has small successive steps, so MASD stays
-        // low even as the floor lifts — that asymmetry is what makes the
-        // queue-build detector immune to jitter.
-        self.rtt_masd_ms =
-            self.rtt_masd_ms * (1.0 - RTT_MASD_ALPHA) + delta_rtt.abs() * RTT_MASD_ALPHA;
         self.prev_rtt_ms = current_rtt;
 
         // Dual-window minimum RTT baseline tracking, windowed by time because
@@ -207,29 +212,16 @@ impl RttTracker {
         self.rtt_avg_delta.value().abs() < 1.0
     }
 
-    /// Jitter-immune delay gradient (ms): how far the recent (fast)
-    /// propagation floor has lifted above the long-term (slow) floor.
-    /// A pure-jitter link keeps both minima at the propagation floor, so
-    /// the gradient stays near zero; a genuine standing queue lifts the
-    /// recent floor above the long-term one. Clamped at zero (a falling
-    /// RTT is not queue building).
+    /// How far the recent floor of the data-packet round trips sits above
+    /// the floor before it (ms). See [`QueueDelayDetector`].
     pub fn rtt_gradient_ms(&self) -> f64 {
-        (self.rtt_min_fast_ms - self.rtt_min_slow_ms).max(0.0)
+        self.queue_delay.rise_ms()
     }
 
-    /// True when the delay gradient indicates a standing queue forming,
-    /// rather than jitter. Trips when the gradient exceeds
-    /// `GRAD_TRIP_SIGMA` MASD units, floored at `GRAD_TRIP_FLOOR_FRACTION`
-    /// of the link's own minimum RTT so a very clean link still needs a
-    /// meaningful absolute rise. Returns false until the baseline is
-    /// established.
+    /// True when the data-packet round trips show a standing queue forming
+    /// rather than jitter. See [`QueueDelayDetector`].
     pub fn queue_building_suspected(&self) -> bool {
-        if !self.kalman_rtt.is_initialized() || !self.rtt_min_ms.is_finite() {
-            return false;
-        }
-        let trip =
-            (GRAD_TRIP_SIGMA * self.rtt_masd_ms).max(GRAD_TRIP_FLOOR_FRACTION * self.rtt_min_ms);
-        self.rtt_gradient_ms() > trip
+        self.queue_delay.queue_suspected()
     }
 
     /// The smoothed RTT, 0 until the first sample.
@@ -332,13 +324,13 @@ mod tests {
     // Fixed virtual clock: injected `now` means these tests read no real clock.
     const T0: u64 = 1_000_000;
 
-    /// Feed `rtt` every `step_ms` for `span_ms`, starting after `t`. Returns
-    /// the clock at the last sample.
+    /// Feed a data-packet round trip of `rtt` every `step_ms` for `span_ms`,
+    /// starting after `t`. Returns the clock at the last sample.
     fn feed(tracker: &mut RttTracker, t: u64, rtt: u64, step_ms: u64, span_ms: u64) -> u64 {
         let mut now = t;
         while now < t + span_ms {
             now += step_ms;
-            tracker.update_estimate(rtt, now);
+            tracker.record_data_round_trip(now - rtt, now, 0);
         }
         now
     }
@@ -460,7 +452,8 @@ mod tests {
         // even though MASD is large.
         for i in 0..80u64 {
             let rtt = if i % 2 == 0 { 40 } else { 60 };
-            tracker.update_estimate(rtt, T0 + i * 100);
+            let now = T0 + i * 100;
+            tracker.record_data_round_trip(now - rtt, now, 0);
         }
         assert!(
             !tracker.queue_building_suspected(),
@@ -468,6 +461,37 @@ mod tests {
             tracker.rtt_gradient_ms(),
             tracker.rtt_masd_ms
         );
+    }
+
+    #[test]
+    fn test_a_link_that_starts_carrying_data_is_not_a_queue() {
+        // Keepalives measured the bare 31 ms path while the link was idle.
+        // Data packets wait for this sender's batch flush before they leave,
+        // so their round trips read 37 to 44 ms on the same flat path. That
+        // offset is not a queue.
+        let mut tracker = RttTracker::default();
+        for i in 0..20u64 {
+            let now = T0 + i * 1_000;
+            tracker.record_round_trip(now - 31, now);
+        }
+        let mut now = T0 + 20_000;
+        for i in 0..400u64 {
+            now += 10;
+            tracker.record_data_round_trip(now - (37 + i % 8), now, 0);
+        }
+        assert!(
+            !tracker.queue_building_suspected(),
+            "gradient={:.1}, masd={:.1}",
+            tracker.rtt_gradient_ms(),
+            tracker.rtt_masd_ms
+        );
+        // A queue that then builds on the loaded link, and stands for longer
+        // than the fast window, still trips.
+        for i in 0..600u64 {
+            now += 10;
+            tracker.record_data_round_trip(now - (37 + (i / 4).min(60) + i % 8), now, 0);
+        }
+        assert!(tracker.queue_building_suspected());
     }
 
     #[test]
@@ -483,7 +507,7 @@ mod tests {
         for _ in 0..60 {
             rtt += 2;
             t += 100;
-            tracker.update_estimate(rtt, t);
+            tracker.record_data_round_trip(t - rtt, t, 0);
         }
         assert!(
             tracker.queue_building_suspected(),
