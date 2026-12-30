@@ -200,3 +200,59 @@ async fn dropping_the_channel_keeps_the_sender_running() {
     assert!(!sender.is_finished(), "the sender stopped");
     sender.abort();
 }
+
+/// The weight of each uplink in the latest stats snapshot, sorted by IP.
+fn weights(stats: &SharedStats) -> Vec<(IpAddr, u8)> {
+    let mut links: Vec<(IpAddr, u8)> = stats.get().links.iter().map(|l| (l.ip, l.weight)).collect();
+    links.sort();
+    links
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn weights_travel_with_the_uplink_list() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let receiver_port = receiver.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(ReceiverLog::default()));
+    tokio::spawn(run_fake_receiver(receiver, log.clone()));
+
+    let a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let (uplinks_tx, uplinks_rx) = watch::channel(vec![(a, 5u8), (b, 1u8)]);
+    let stats = SharedStats::new();
+
+    let sender = tokio::spawn({
+        let stats = stats.clone();
+        async move {
+            run_sender_with_uplink_reload(
+                0,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "127.0.0.1",
+                receiver_port,
+                "/nonexistent/srtla-send-uplinks.txt",
+                DynamicConfig::new(),
+                stats,
+                srtla_core::priority::CriticalWindow::new(),
+                SubscriptionHub::new(),
+                Arc::new(LoopbackBinder),
+                Some(uplinks_rx),
+            )
+            .await
+        }
+    });
+
+    wait_for("both uplinks with their weights", || {
+        weights(&stats) == [(a, 5), (b, 1)]
+    })
+    .await;
+
+    // A reload that only changes weights re-weights the links in place.
+    uplinks_tx.send(vec![(a, 1), (b, 10)]).unwrap();
+    wait_for("the new weights", || weights(&stats) == [(a, 1), (b, 10)]).await;
+    assert_eq!(
+        log.lock().unwrap().reg1s,
+        1,
+        "the sender asked for a second group"
+    );
+    assert!(!sender.is_finished(), "the sender stopped");
+    sender.abort();
+}
