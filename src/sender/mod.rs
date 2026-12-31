@@ -505,11 +505,17 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
                                 loss_degraded: cc_snap.map(|s| s.loss_degraded).unwrap_or(false),
                             });
                         }
+                        // Empty, and so free, unless the host names its uplinks.
+                        let link_names: HashMap<ConnectionId, String> = conn_io
+                            .iter()
+                            .filter_map(|(id, io)| Some((*id, io.name.clone()?)))
+                            .collect();
                         shared_stats.update(
                             &connections,
                             &housekeeping_snap,
                             Some(&classification),
                             Some(&link_cc_snapshots),
+                            Some(&link_names),
                         );
 
                         // Fan the fresh snapshot out to any `stats` subscribers

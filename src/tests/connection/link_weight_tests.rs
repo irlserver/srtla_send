@@ -233,7 +233,7 @@ mod tests {
         let mut conns = rt.block_on(create_test_connections(2));
         conns[0].link_weight = 10;
         let stats = SharedStats::new();
-        stats.update(&conns, &classic(), None, None);
+        stats.update(&conns, &classic(), None, None, None);
         let text = crate::metrics::render(
             &stats,
             &crate::config::DynamicConfig::new(),

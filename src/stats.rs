@@ -40,6 +40,10 @@ pub struct LinkStats {
     pub ip: IpAddr,
     /// Human-readable label (e.g., "host:port via ip")
     pub label: String,
+    /// The host's name for this uplink (`sender::Uplink::name`); absent for an
+    /// uplink known by its IP. Two named uplinks may share `ip`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// True if SRTLA registration completed (REG3 received)
     pub connected: bool,
     /// True if no packets received within timeout period
@@ -290,12 +294,16 @@ impl SharedStats {
     /// `classification` carries the weak-link classifier's per-tick output.
     /// Pass `None` when the classifier is disabled or unavailable; the weak
     /// fields are populated with neutral defaults in that case.
+    ///
+    /// `names` maps the `conn_id` of each named uplink to its name; `None` (or a
+    /// link missing from it) leaves that link unnamed.
     pub fn update(
         &self,
         connections: &[SrtlaConnection],
         config: &ConfigSnapshot,
         classification: Option<&ClassificationResult>,
         link_cc: Option<&HashMap<u64, LinkCcSnapshot>>,
+        names: Option<&HashMap<u64, String>>,
     ) {
         let current_time_ms = now_ms();
         let quality_enabled = config.quality_enabled && !config.mode.is_classic();
@@ -377,6 +385,7 @@ impl SharedStats {
             let link = LinkStats {
                 ip: conn.local_ip,
                 label: conn.label.clone(),
+                name: names.and_then(|names| names.get(&conn.conn_id)).cloned(),
                 connected: conn.connected,
                 timed_out,
                 window: conn.window,
@@ -484,10 +493,30 @@ mod tests {
             quality_enabled: true,
             ..ConfigSnapshot::default()
         };
-        stats.update(&[], &config, None, None);
+        stats.update(&[], &config, None, None, None);
         let snapshot = stats.get();
         assert_eq!(snapshot.mode, "enhanced");
         assert!(snapshot.quality_enabled);
+    }
+
+    #[tokio::test]
+    async fn a_named_link_carries_its_name_and_an_unnamed_one_has_none() {
+        let conns = crate::test_helpers::create_test_connections(2).await;
+        let names = HashMap::from([(conns[0].conn_id, "wwan0".to_string())]);
+        let stats = SharedStats::new();
+
+        stats.update(&conns, &ConfigSnapshot::default(), None, None, Some(&names));
+
+        let snapshot = stats.get();
+        assert_eq!(snapshot.links[0].name.as_deref(), Some("wwan0"));
+        assert_eq!(snapshot.links[1].name, None);
+        let json = stats.to_json();
+        assert_eq!(
+            json.matches(r#""name":"#).count(),
+            1,
+            "an unnamed link has no name key at all: {json}"
+        );
+        assert!(json.contains(r#""name":"wwan0""#));
     }
 
     #[test]
