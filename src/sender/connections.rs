@@ -69,9 +69,9 @@ pub fn reload_lookup(
 /// counts only for a family that no uplink has an address in.
 ///
 /// `new_names` runs parallel to `new_ips` (empty: no uplink is named). Uplinks
-/// are matched by their label, so a named uplink whose IP changed stays and is
-/// rebound in place: same `conn_id`, weight and label, a new socket on the new
-/// IP. Returns the ids of those links; the caller restarts their readers.
+/// are matched by their [`UplinkKey`], so a named uplink whose IP changed stays
+/// and is rebound in place: same `conn_id`, weight and label, a new socket on the
+/// new IP. Returns the ids of those links; the caller restarts their readers.
 ///
 /// If none of the listed IPs can carry an uplink, the current ones stay, like
 /// for a list without a valid IP.
@@ -90,7 +90,19 @@ pub fn apply_connection_changes(
     fresh: &[SocketAddr],
     reg: &mut SrtlaRegistrationManager,
 ) -> SmallVec<u64, 4> {
-    let labels = uplink_labels(receiver_host, receiver_port, new_ips, new_names);
+    let keys = uplink_keys(new_ips, new_names);
+    // Taken before the I/O map changes; a link keeps its key for the reload.
+    let current: SmallVec<(u64, UplinkKey), 4> = connections
+        .iter()
+        .map(|c| (c.conn_id, conn_key(c, conn_io)))
+        .collect();
+    let key_of = |conn: &SrtlaConnection| {
+        current
+            .iter()
+            .find(|(id, _)| *id == conn.conn_id)
+            .map(|(_, key)| key.clone())
+            .unwrap_or(UplinkKey::Ip(conn.local_ip))
+    };
     let mut answers = pinned_remotes(connections, conn_io);
     let pinned = answers.len();
     for addr in fresh {
@@ -99,16 +111,16 @@ pub fn apply_connection_changes(
         }
     }
 
-    // The first entry with a label is the one that counts, like the first
-    // entry with an IP before uplinks had names.
-    let added_idx: SmallVec<usize, 4> = (0..labels.len())
-        .filter(|&i| labels.iter().position(|l| *l == labels[i]) == Some(i))
-        .filter(|&i| !connections.iter().any(|c| c.label == labels[i]))
+    // The first entry with a key is the one that counts, like the first entry
+    // with an IP before uplinks had names.
+    let added_idx: SmallVec<usize, 4> = (0..keys.len())
+        .filter(|&i| keys.iter().position(|k| *k == keys[i]) == Some(i))
+        .filter(|&i| !current.iter().any(|(_, key)| *key == keys[i]))
         .collect();
     let added_ips: SmallVec<IpAddr, 4> = added_idx.iter().map(|&i| new_ips[i]).collect();
     let added_weights: SmallVec<u8, 4> = added_idx
         .iter()
-        .map(|&i| weight_for_label(&labels, new_weights, &labels[i]))
+        .map(|&i| weight_for_key(&keys, new_weights, &keys[i]))
         .collect();
     let added_names: SmallVec<Option<String>, 4> = added_idx
         .iter()
@@ -127,7 +139,7 @@ pub fn apply_connection_changes(
 
     let (kept, removed): (SmallVec<_, 4>, SmallVec<_, 4>) = connections
         .drain(..)
-        .partition(|c| labels.contains(&c.label));
+        .partition(|c| keys.contains(&key_of(c)));
     *connections = kept;
     if connections.is_empty() && added.is_empty() {
         warn!("none of the reloaded IPs can carry an uplink; keeping the current ones");
@@ -149,16 +161,9 @@ pub fn apply_connection_changes(
 
     // Weight changes on the links that stay (a reload may only re-weight).
     reweight(connections, |c| {
-        weight_for_label(&labels, new_weights, &c.label)
+        weight_for_key(&keys, new_weights, &key_of(c))
     });
-    let rebound = rebind_moved(
-        connections,
-        conn_io,
-        new_ips,
-        &labels,
-        &answers,
-        seq_tracker,
-    );
+    let rebound = rebind_moved(connections, conn_io, new_ips, &keys, &answers, seq_tracker);
 
     for conn in added
         .iter()
@@ -181,18 +186,15 @@ fn rebind_moved(
     connections: &mut [SrtlaConnection],
     conn_io: &mut ConnIoMap,
     new_ips: &[IpAddr],
-    labels: &[String],
+    keys: &[UplinkKey],
     answers: &[SocketAddr],
     seq_tracker: &mut SequenceTracker,
 ) -> SmallVec<u64, 4> {
     let mut rebound = SmallVec::new();
     let now = now_ms();
     for conn in connections.iter_mut() {
-        let Some(ip) = labels
-            .iter()
-            .position(|l| *l == conn.label)
-            .map(|i| new_ips[i])
-        else {
+        let key = conn_key(conn, conn_io);
+        let Some(ip) = keys.iter().position(|k| *k == key).map(|i| new_ips[i]) else {
             continue;
         };
         if ip == conn.local_ip {
@@ -201,18 +203,23 @@ fn rebind_moved(
         let Some(io) = conn_io.get_mut(&conn.conn_id) else {
             continue;
         };
+        // A move to the other family dials the bond's address in that family,
+        // the same one an uplink added in that family would get. Without one
+        // the link stays as it is, so the next reload can still make the move.
+        let remote = match select_remote_for_source(answers, ip) {
+            Ok(remote) => remote,
+            Err(e) => {
+                warn!("{}: cannot move to {ip} yet: {e}", conn.label);
+                continue;
+            }
+        };
         info!(
             "uplink {} moves from {} to {}",
             conn.label, conn.local_ip, ip
         );
         conn.local_ip = ip;
-        // A move to the other family dials the bond's address in that family,
-        // the same one an uplink added in that family would get.
-        let moved = select_remote_for_source(answers, ip).and_then(|remote| {
-            io.remote = remote;
-            rebuild_uplink_socket(conn, io, seq_tracker, now)
-        });
-        match moved {
+        io.remote = remote;
+        match rebuild_uplink_socket(conn, io, seq_tracker, now) {
             Ok(()) => rebound.push(conn.conn_id),
             Err(e) => {
                 // Housekeeping retries the rebuild on the new IP on timeout.
@@ -225,25 +232,40 @@ fn rebind_moved(
 }
 
 /// What identifies an uplink across reloads: its name if the host gave it one,
-/// otherwise its IP.
+/// otherwise its IP. Kept apart from the label, which only shows it, so a name
+/// that reads like an IP is still not that IP's unnamed uplink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UplinkKey {
+    Named(String),
+    Ip(IpAddr),
+}
+
+/// The [`UplinkKey`] of every entry of a list (`names` parallel to `ips`).
+fn uplink_keys(ips: &[IpAddr], names: &[Option<String>]) -> SmallVec<UplinkKey, 4> {
+    ips.iter()
+        .enumerate()
+        .map(|(i, ip)| match name_at(names, i) {
+            Some(name) => UplinkKey::Named(name.to_owned()),
+            None => UplinkKey::Ip(*ip),
+        })
+        .collect()
+}
+
+/// The [`UplinkKey`] of a live uplink: the name its I/O half carries, else its IP.
+fn conn_key(conn: &SrtlaConnection, conn_io: &ConnIoMap) -> UplinkKey {
+    match conn_io.get(&conn.conn_id).and_then(|io| io.name.as_deref()) {
+        Some(name) => UplinkKey::Named(name.to_owned()),
+        None => UplinkKey::Ip(conn.local_ip),
+    }
+}
+
+/// How an uplink shows in logs and stats: by its name if it has one, otherwise
+/// by its IP. Identity is its [`UplinkKey`].
 fn uplink_label(receiver_host: &str, receiver_port: u16, ip: IpAddr, name: Option<&str>) -> String {
     match name {
         Some(name) => format!("{receiver_host}:{receiver_port} via {name}"),
         None => format!("{receiver_host}:{receiver_port} via {ip}"),
     }
-}
-
-/// [`uplink_label`] for every entry of a list (`names` parallel to `ips`).
-fn uplink_labels(
-    receiver_host: &str,
-    receiver_port: u16,
-    ips: &[IpAddr],
-    names: &[Option<String>],
-) -> SmallVec<String, 4> {
-    ips.iter()
-        .enumerate()
-        .map(|(i, ip)| uplink_label(receiver_host, receiver_port, *ip, name_at(names, i)))
-        .collect()
 }
 
 /// The name of entry `i` of a list; `None` past the end (an empty `names` list
@@ -252,13 +274,12 @@ fn name_at(names: &[Option<String>], i: usize) -> Option<&str> {
     names.get(i).and_then(|name| name.as_deref())
 }
 
-/// Operator weight for the uplink labelled `label` from the parallel
-/// `labels`/`weights` lists (first match wins); 1 when the lists carry no
-/// weight for it. [`weight_for`] by label instead of IP.
-fn weight_for_label(labels: &[String], weights: &[u8], label: &str) -> u8 {
-    labels
-        .iter()
-        .position(|candidate| candidate == label)
+/// Operator weight for the uplink with `key` from the parallel `keys`/`weights`
+/// lists (first match wins); 1 when the lists carry no weight for it.
+/// [`weight_for`] by key instead of IP.
+fn weight_for_key(keys: &[UplinkKey], weights: &[u8], key: &UplinkKey) -> u8 {
+    keys.iter()
+        .position(|candidate| candidate == key)
         .and_then(|i| weights.get(i).copied())
         .unwrap_or(srtla_core::connection::LINK_WEIGHT_MIN)
 }
@@ -326,7 +347,7 @@ pub fn create_connections(
     binder: &Arc<dyn UplinkBinder>,
     conn_io: &mut ConnIoMap,
 ) -> SmallVec<SrtlaConnection, 4> {
-    let labels = uplink_labels(receiver_host, receiver_port, ips, names);
+    let keys = uplink_keys(ips, names);
     let mut connections = SmallVec::new();
     for (i, ip) in ips.iter().enumerate() {
         let name = name_at(names, i);
@@ -336,7 +357,7 @@ pub fn create_connections(
         };
         match dialed {
             Ok((mut conn, io)) => {
-                conn.set_link_weight(weight_for_label(&labels, weights, &labels[i]));
+                conn.set_link_weight(weight_for_key(&keys, weights, &keys[i]));
                 info!("added uplink {} (weight {})", conn.label, conn.link_weight);
                 conn_io.insert(conn.conn_id, io);
                 connections.push(conn);
@@ -711,6 +732,18 @@ mod tests {
         names: &[Option<String>],
         binder: &Arc<dyn UplinkBinder>,
     ) -> SmallVec<u64, 4> {
+        reload_named_with(connections, conn_io, new_ips, names, binder, &[])
+    }
+
+    /// [`reload_named`] with `fresh` as the answer of the receiver lookup.
+    fn reload_named_with(
+        connections: &mut SmallVec<SrtlaConnection, 4>,
+        conn_io: &mut ConnIoMap,
+        new_ips: &[IpAddr],
+        names: &[Option<String>],
+        binder: &Arc<dyn UplinkBinder>,
+        fresh: &[SocketAddr],
+    ) -> SmallVec<u64, 4> {
         apply_connection_changes(
             connections,
             conn_io,
@@ -722,9 +755,104 @@ mod tests {
             &mut None,
             &mut SequenceTracker::new(),
             binder,
-            &[],
+            fresh,
             &mut SrtlaRegistrationManager::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn a_move_to_a_family_without_a_receiver_address_waits_for_the_next_reload() {
+        let (mut connections, mut conn_io) = pinned_bond().await;
+        let kept = [connections[0].local_ip, connections[1].local_ip];
+        let mut names = vec![None, None];
+        names.extend(named(&["wwan0"]));
+        let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
+        let v4: IpAddr = "127.0.0.1".parse().unwrap();
+        reload_named(
+            &mut connections,
+            &mut conn_io,
+            &[kept[0], kept[1], v4],
+            &names,
+            &binder,
+        );
+        let id = connections
+            .iter()
+            .find(|c| c.local_ip == v4)
+            .unwrap()
+            .conn_id;
+        let v6: IpAddr = "::1".parse().unwrap();
+
+        // The bond has no IPv6 receiver address, and the lookup found none.
+        let rebound = reload_named(
+            &mut connections,
+            &mut conn_io,
+            &[kept[0], kept[1], v6],
+            &names,
+            &binder,
+        );
+
+        assert!(rebound.is_empty());
+        let conn = connections.iter().find(|c| c.conn_id == id).unwrap();
+        assert_eq!(
+            conn.local_ip, v4,
+            "nothing changed, so the move can still happen"
+        );
+        assert_eq!(conn_io[&id].remote, bond_remote());
+
+        // The next reload has an IPv6 answer.
+        let v6_remote: SocketAddr = "[::1]:7001".parse().unwrap();
+        reload_named_with(
+            &mut connections,
+            &mut conn_io,
+            &[kept[0], kept[1], v6],
+            &names,
+            &binder,
+            &[v6_remote],
+        );
+
+        let conn = connections.iter().find(|c| c.conn_id == id).unwrap();
+        assert_eq!(conn.local_ip, v6);
+        assert_eq!(conn_io[&id].remote, v6_remote);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_reads_like_an_ip_is_not_that_ips_unnamed_uplink() {
+        let (mut connections, mut conn_io) = pinned_bond().await;
+        let kept = [connections[0].local_ip, connections[1].local_ip];
+        let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
+        let mut names = vec![None, None];
+        names.extend(named(&["127.0.0.1"]));
+        reload_named(
+            &mut connections,
+            &mut conn_io,
+            &[kept[0], kept[1], "127.0.0.2".parse().unwrap()],
+            &names,
+            &binder,
+        );
+        let named_id = connections
+            .iter()
+            .find(|c| conn_io[&c.conn_id].name.is_some())
+            .unwrap()
+            .conn_id;
+
+        // An ips file reload lists 127.0.0.1, unnamed.
+        let unnamed: IpAddr = "127.0.0.1".parse().unwrap();
+        let rebound = reload_named(
+            &mut connections,
+            &mut conn_io,
+            &[kept[0], kept[1], unnamed],
+            &[],
+            &binder,
+        );
+
+        assert!(rebound.is_empty());
+        assert!(
+            connections.iter().all(|c| c.conn_id != named_id),
+            "the named uplink is not in the list, so it goes"
+        );
+        let conn = connections.iter().find(|c| c.local_ip == unnamed).unwrap();
+        assert_eq!(conn_io[&conn.conn_id].name, None);
+        assert_eq!(conn.label, "rec.example.com:5000 via 127.0.0.1");
     }
 
     /// Binds like [`crate::net::SourceIpBinder`] and records the name of every
