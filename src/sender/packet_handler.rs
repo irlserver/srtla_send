@@ -816,6 +816,7 @@ mod tests {
             socket: Arc::new(BatchUdpSocket::new(socket).unwrap()),
             binder: Arc::new(SourceIpBinder),
             remote,
+            name: None,
         }
     }
 

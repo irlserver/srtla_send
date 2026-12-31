@@ -25,12 +25,22 @@ use tracing::{debug, warn};
 /// must call `Network.bindSocket` on the wifi or cellular `Network`), the host
 /// supplies a `CallbackBinder` that operates on the raw fd instead.
 ///
-/// The uplink identity stays keyed on `IpAddr` in both cases; only the act of
-/// steering the socket differs.
+/// An uplink is identified by its source IP, or by its name when the host gives
+/// it one (see `sender::Uplink`). A named uplink keeps its identity when its IP
+/// changes, and two named uplinks may share an IP when the binder steers them
+/// apart (by device, for example).
 pub trait UplinkBinder: Send + Sync {
     /// Steer `sock` (already created with buffers set, no traffic yet) onto the
     /// egress identified by `ip`.
     fn bind(&self, sock: &Socket, ip: IpAddr) -> Result<()>;
+
+    /// [`Self::bind`] for an uplink the host named. A binder that steers by
+    /// name (an interface, a network handle) overrides this; the default
+    /// ignores the name.
+    fn bind_named(&self, sock: &Socket, ip: IpAddr, name: Option<&str>) -> Result<()> {
+        let _ = name;
+        self.bind(sock, ip)
+    }
 }
 
 /// Default binder. Binds the socket to the uplink source IP on an ephemeral
@@ -64,6 +74,30 @@ where
 {
     fn bind(&self, sock: &Socket, ip: IpAddr) -> Result<()> {
         (self.0)(sock.as_raw_fd(), ip).context("host bindSocket callback")
+    }
+}
+
+/// [`CallbackBinder`] whose closure also gets the uplink's name (`None` for an
+/// unnamed uplink), for hosts that steer by interface or network handle, for
+/// example with `SO_BINDTODEVICE`.
+///
+/// Exported for library consumers; the CLI binary never constructs it.
+#[cfg(unix)]
+pub struct NamedCallbackBinder<F>(pub F)
+where
+    F: Fn(RawFd, IpAddr, Option<&str>) -> std::io::Result<()> + Send + Sync;
+
+#[cfg(unix)]
+impl<F> UplinkBinder for NamedCallbackBinder<F>
+where
+    F: Fn(RawFd, IpAddr, Option<&str>) -> std::io::Result<()> + Send + Sync,
+{
+    fn bind(&self, sock: &Socket, ip: IpAddr) -> Result<()> {
+        self.bind_named(sock, ip, None)
+    }
+
+    fn bind_named(&self, sock: &Socket, ip: IpAddr, name: Option<&str>) -> Result<()> {
+        (self.0)(sock.as_raw_fd(), ip, name).context("host bind callback")
     }
 }
 

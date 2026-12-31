@@ -20,8 +20,8 @@ pub(crate) use client_dedup::ClientDedup;
 use client_pin::ClientPin;
 // Re-export connection management functions for tests
 pub use connections::{
-    apply_connection_changes, apply_link_weights, create_connections_from_ips, recover_connection,
-    reload_lookup,
+    apply_connection_changes, apply_link_weights, create_connections, create_connections_from_ips,
+    recover_connection, reload_lookup,
 };
 // Re-export public items used by tests
 pub use housekeeping::GLOBAL_TIMEOUT_MS;
@@ -59,7 +59,7 @@ pub use uplink::ConnIo;
 pub use uplink::ConnIoMap;
 #[cfg(test)]
 pub(crate) use uplink::UplinkPacket;
-use uplink::{ConnectionId, ReaderHandle, create_uplink_channel, sync_readers};
+use uplink::{ConnectionId, ReaderHandle, create_uplink_channel, restart_reader_for, sync_readers};
 // Re-exported so the handshake-sniffing tests drive the real receive path.
 #[cfg(test)]
 pub(crate) use uplink_recv::process_uplink_packet;
@@ -112,10 +112,59 @@ pub async fn run_sender_with_config(
 ///
 /// A plain `Vec<IpAddr>` gives every uplink weight 1. A `Vec<(IpAddr, u8)>`
 /// carries an operator link weight per uplink (1 to 10, like the second field
-/// of an ips file line), normalised the same way.
+/// of an ips file line), normalised the same way. A `Vec<Uplink>` can also name
+/// each uplink.
 pub trait UplinkList: Clone + Send + Sync + 'static {
     /// The addresses and their weights, in the same order.
     fn weighted(&self) -> (SmallVec<IpAddr, 4>, SmallVec<u8, 4>);
+
+    /// The name of each uplink, in the same order as [`Self::weighted`]; empty
+    /// when none is named. See [`Uplink::name`].
+    fn names(&self) -> SmallVec<Option<String>, 4> {
+        SmallVec::new()
+    }
+}
+
+/// One uplink of a host's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uplink {
+    /// The source address the uplink's socket binds.
+    pub ip: IpAddr,
+    /// Operator link weight, 1 to 10, normalised like an ips file's.
+    pub weight: u8,
+    /// A stable name for the uplink (an interface, a modem slot), or `None` to
+    /// know it by its IP. A named uplink keeps its identity when its IP changes:
+    /// a reload rebinds it in place instead of replacing it. Two named uplinks
+    /// may share an IP if the binder steers them apart
+    /// ([`crate::net::UplinkBinder::bind_named`]). The name is part of the
+    /// uplink's label, so it shows in logs and stats.
+    pub name: Option<String>,
+}
+
+impl UplinkList for Vec<Uplink> {
+    fn weighted(&self) -> (SmallVec<IpAddr, 4>, SmallVec<u8, 4>) {
+        let ips = self.iter().map(|uplink| uplink.ip).collect();
+        let mut weights: SmallVec<u8, 4> = self.iter().map(|uplink| uplink.weight).collect();
+        normalise_link_weights(&mut weights);
+        (ips, weights)
+    }
+
+    fn names(&self) -> SmallVec<Option<String>, 4> {
+        self.iter().map(|uplink| uplink.name.clone()).collect()
+    }
+}
+
+/// An uplink list as the event loop holds it: addresses, weights and names in
+/// the same order (no names: an empty list).
+type UplinkSet = (
+    SmallVec<IpAddr, 4>,
+    SmallVec<u8, 4>,
+    SmallVec<Option<String>, 4>,
+);
+
+fn uplink_set<U: UplinkList>(list: &U) -> UplinkSet {
+    let (ips, weights) = list.weighted();
+    (ips, weights, list.names())
 }
 
 impl UplinkList for Vec<IpAddr> {
@@ -208,13 +257,19 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
 
     let from_channel = uplinks
         .as_mut()
-        .map(|rx| rx.borrow_and_update().weighted())
-        .filter(|(ips, _)| !ips.is_empty());
-    let (ips, weights) = match from_channel {
-        Some(weighted) => weighted,
-        None => read_weighted_ip_list(ips_file)?,
+        .map(|rx| uplink_set(&*rx.borrow_and_update()))
+        .filter(|(ips, ..)| !ips.is_empty());
+    let (ips, weights, names) = match from_channel {
+        Some(set) => set,
+        None => {
+            let (ips, weights) = read_weighted_ip_list(ips_file)?;
+            (ips, weights, SmallVec::new())
+        }
     };
-    debug!("uplink IPs loaded: {}", describe_weights(&ips, &weights));
+    debug!(
+        "uplink IPs loaded: {}",
+        describe_uplinks(&ips, &weights, &names)
+    );
     if ips.is_empty() {
         return Err(anyhow!("no IPs in list: {}", ips_file));
     }
@@ -227,9 +282,10 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
     let answers = resolve_remote_all(receiver_host, receiver_port)
         .await
         .with_context(|| format!("resolve receiver {receiver_host}"))?;
-    let mut connections = create_connections_from_ips(
+    let mut connections = create_connections(
         &ips,
         &weights,
+        &names,
         &answers,
         receiver_host,
         receiver_port,
@@ -282,7 +338,7 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
 
     // An IP list that waits for its receiver lookup. The lookup runs beside the
     // event loop, because one that hangs would stop the stream.
-    let mut pending_reload: Option<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>, ResolveFuture)> = None;
+    let mut pending_reload: Option<(UplinkSet, ResolveFuture)> = None;
 
     // SIGTERM/SIGINT drive a graceful `Ok(())` return so the process exits 0
     // under a supervisor instead of dying to the default signal action.
@@ -487,36 +543,40 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
                     }
                     $($sighup_branch)*
                     update = next_uplink_list(&mut uplinks) => {
-                        let Some((ips, weights)) = update else {
+                        let Some(set) = update else {
                             info!("uplink channel closed; keeping current uplinks");
                             continue;
                         };
-                        if ips.is_empty() {
+                        if set.0.is_empty() {
                             warn!("refusing empty uplink list; keeping current connections");
                             continue;
                         }
-                        info!("received uplink list with {} IPs", ips.len());
+                        info!("received uplink list with {} IPs", set.0.len());
                         let lookup = reload_lookup(
                             &connections,
                             &conn_io,
-                            &ips,
+                            &set.0,
                             receiver_host,
                             receiver_port,
                             &crate::net::DnsResolver,
                         );
                         // A newer list replaces one that still waits.
-                        pending_reload = Some((ips, weights, lookup));
+                        pending_reload = Some((set, lookup));
                     }
-                    fresh = async { pending_reload.as_mut().unwrap().2.as_mut().await },
+                    fresh = async { pending_reload.as_mut().unwrap().1.as_mut().await },
                         if pending_reload.is_some() =>
                     {
-                        let (ips, weights, _) = pending_reload.take().unwrap();
-                        info!("applying uplink IPs: {}", describe_weights(&ips, &weights));
-                        apply_connection_changes(
+                        let ((ips, weights, names), _) = pending_reload.take().unwrap();
+                        info!(
+                            "applying uplink IPs: {}",
+                            describe_uplinks(&ips, &weights, &names)
+                        );
+                        let rebound = apply_connection_changes(
                             &mut connections,
                             &mut conn_io,
                             &ips,
                             &weights,
+                            &names,
                             receiver_host,
                             receiver_port,
                             &mut last_selected_idx,
@@ -527,6 +587,12 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
                         );
                         info!("connection changes applied successfully");
                         sync_readers(&connections, &conn_io, &mut reader_handles, &packet_tx);
+                        // A rebound uplink kept its conn_id but has a new socket.
+                        for conn in connections.iter().filter(|c| rebound.contains(&c.conn_id)) {
+                            if let Some(io) = conn_io.get(&conn.conn_id) {
+                                restart_reader_for(conn, io.socket.clone(), &mut reader_handles, &packet_tx);
+                            }
+                        }
                     }
                     _ = &mut batch_flush_sleep, if batch_flush_armed => {
                         batch_flush_armed = false;
@@ -564,8 +630,9 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
                         receiver_port,
                         &crate::net::DnsResolver,
                     );
-                    // A newer list replaces one that still waits.
-                    pending_reload = Some((ips, weights, lookup));
+                    // A newer list replaces one that still waits. An ips file
+                    // names no uplink.
+                    pending_reload = Some(((ips, weights, SmallVec::new()), lookup));
                 }
                 reload::IpReload::Refuse(reason) => {
                     warn!(
@@ -593,12 +660,12 @@ pub async fn run_sender_with_uplink_reload<U: UplinkList>(
 /// it never resolves at all.
 async fn next_uplink_list<U: UplinkList>(
     uplinks: &mut Option<watch::Receiver<U>>,
-) -> Option<(SmallVec<IpAddr, 4>, SmallVec<u8, 4>)> {
+) -> Option<UplinkSet> {
     let Some(rx) = uplinks.as_mut() else {
         return std::future::pending().await;
     };
     match rx.changed().await {
-        Ok(()) => Some(rx.borrow_and_update().weighted()),
+        Ok(()) => Some(uplink_set(&*rx.borrow_and_update())),
         Err(_) => {
             *uplinks = None;
             None
@@ -610,15 +677,20 @@ pub fn read_ip_list(path: &str) -> Result<SmallVec<IpAddr, 4>> {
     Ok(read_weighted_ip_list(path)?.0)
 }
 
-/// `ip weight` pairs for a log line, e.g. `192.168.0.15 (weight 10), 192.168.0.2
-/// (weight 1)`.
-fn describe_weights(ips: &[IpAddr], weights: &[u8]) -> String {
+/// An uplink list for a log line, e.g. `192.168.0.15 (weight 10), 192.168.0.2
+/// (weight 1)`; a named uplink is `wwan0 10.0.0.2 (weight 1)`.
+fn describe_uplinks(ips: &[IpAddr], weights: &[u8], names: &[Option<String>]) -> String {
     ips.iter()
-        .map(|ip| {
-            format!(
-                "{ip} (weight {})",
-                connections::weight_for(ips, weights, *ip)
-            )
+        .enumerate()
+        .map(|(i, ip)| {
+            let weight = weights
+                .get(i)
+                .copied()
+                .unwrap_or(srtla_core::connection::LINK_WEIGHT_MIN);
+            match names.get(i).and_then(|name| name.as_deref()) {
+                Some(name) => format!("{name} {ip} (weight {weight})"),
+                None => format!("{ip} (weight {weight})"),
+            }
         })
         .collect::<SmallVec<_, 4>>()
         .join(", ")
