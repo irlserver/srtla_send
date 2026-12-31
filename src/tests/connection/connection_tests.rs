@@ -264,6 +264,21 @@ mod tests {
     }
 
     #[test]
+    fn socket_rebuild_keeps_the_bytes_sent() {
+        // A short radio stall rebuilds the socket. The link's usage must survive
+        // it, or every consumer of `bytes_sent_total` sees the counter run
+        // backwards and loses what the link carried.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut conn = rt.block_on(create_test_connection());
+        conn.bitrate.update_on_send(1_316 * 100);
+
+        conn.reset_for_reconnect(now_ms());
+
+        assert_eq!(conn.bitrate.bytes_sent_total, 1_316 * 100);
+        assert_eq!(conn.bitrate.current_bitrate_bps, 0.0);
+    }
+
+    #[test]
     fn socket_rebuild_keeps_the_retry_count() {
         // A rebuilt socket only proves the local bind worked. If it restarted
         // the fast attempts, a link whose path stays dead would retry every

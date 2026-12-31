@@ -6,6 +6,9 @@
 /// timestamp) — use [`BitrateTracker::new`].
 #[derive(Debug, Clone)]
 pub struct BitrateTracker {
+    /// Every wire byte handed to this uplink since the connection was created.
+    /// Monotonic: a socket rebuild does not clear it, so a consumer can read it
+    /// as the link's data usage and take deltas without seeing it go backwards.
     pub bytes_sent_total: u64,
     pub bytes_sent_window: u64,
     pub last_rate_update_ms: u64,
@@ -23,10 +26,12 @@ impl BitrateTracker {
         }
     }
 
-    /// Reset all bitrate tracking state to start fresh measurement window
+    /// Start a fresh measurement window at `now_ms` and drop the rate estimate.
+    /// `bytes_sent_total` is kept: a short radio stall rebuilds the socket, and
+    /// clearing it there would erase the link's usage and make the counter run
+    /// backwards for every consumer.
     pub fn reset(&mut self, now_ms: u64) {
-        self.bytes_sent_total = 0;
-        self.bytes_sent_window = 0;
+        self.bytes_sent_window = self.bytes_sent_total;
         self.last_rate_update_ms = now_ms;
         self.current_bitrate_bps = 0.0;
     }
@@ -102,6 +107,33 @@ mod tests {
         assert_eq!(
             t.current_bitrate_bps, 0.0,
             "an idle window must decay the estimate to zero"
+        );
+    }
+
+    #[test]
+    fn reset_keeps_the_total_and_restarts_the_window() {
+        let mut t = BitrateTracker::new(T0);
+        t.update_on_send(500_000);
+        t.calculate(T0 + 2_500);
+        assert!(t.current_bitrate_bps > 0.0);
+
+        t.reset(T0 + 3_000);
+        assert_eq!(
+            t.bytes_sent_total, 500_000,
+            "a reset must not erase the usage"
+        );
+        assert_eq!(t.current_bitrate_bps, 0.0);
+
+        // The first window after the reset measures only what was sent after it.
+        t.update_on_send(250_000);
+        t.calculate(T0 + 5_000);
+        assert_eq!(t.bytes_sent_total, 750_000);
+        let expected = (250_000u64 * 8) as f64 * 1000.0 / 2_000.0;
+        assert!(
+            (t.current_bitrate_bps - expected).abs() < 1.0,
+            "post-reset window: got {}, expected {}",
+            t.current_bitrate_bps,
+            expected
         );
     }
 
