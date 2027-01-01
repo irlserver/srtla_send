@@ -17,13 +17,13 @@ use std::net::SocketAddr;
 #[cfg(target_vendor = "apple")]
 pub use apple::AppleInterfaceBinder;
 pub use batch_recv::{BatchUdpSocket, RecvMmsgBuffer, recv_udp_batch};
+#[cfg(any(test, feature = "test-internals"))]
+pub use socket::StubResolver;
 // Host-side binder for platforms that steer egress by network handle (Android).
 // Exported for library consumers; the CLI binary does not construct it. Unix
 // only: it binds by raw fd, which Windows does not have.
 #[cfg(unix)]
-pub use socket::CallbackBinder;
-#[cfg(any(test, feature = "test-internals"))]
-pub use socket::StubResolver;
+pub use socket::{CallbackBinder, NamedCallbackBinder};
 pub use socket::{
     DnsResolver, ReceiverResolver, ResolveFuture, ResolvedAddrs, SourceIpBinder, UplinkBinder,
     create_uplink_socket, resolve_remote_all, select_remote_for_source,

@@ -24,6 +24,9 @@ pub struct ConnIo {
     /// Where every send goes. The socket does not keep a copy, so an uplink that
     /// could not open a new socket in a re-home sends to the new address too.
     pub remote: SocketAddr,
+    /// The host's name for this uplink (`sender::Uplink::name`), handed to the
+    /// binder at every socket rebuild. `None` for an uplink known by its IP.
+    pub name: Option<String>,
 }
 
 /// Shell-owned map from `conn_id` to its [`ConnIo`]. Lives entirely inside the

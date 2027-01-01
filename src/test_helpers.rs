@@ -31,6 +31,7 @@ pub fn create_test_conn_io() -> ConnIo {
         socket: Arc::new(BatchUdpSocket::new(socket).unwrap()),
         binder: Arc::new(SourceIpBinder),
         remote,
+        name: None,
     }
 }
 

@@ -281,6 +281,7 @@ pub struct SrtlaConnection {
     pub conn_id: u64,
     // Shell production API: the sender binds egress sockets to this IP and
     // reports it in stats, so it is unconditionally public across the crate seam.
+    // It changes only through [`Self::move_to`].
     pub local_ip: IpAddr,
     pub label: String,
     pub connected: bool,
@@ -1619,6 +1620,17 @@ impl SrtlaConnection {
     pub fn recompute_batch_regime(&mut self) {
         self.batch_sender
             .update_regime_for_bps(self.bitrate.current_bitrate_bps);
+    }
+
+    /// Point this link at another source address, as when a named uplink's
+    /// modem re-attaches and gets a new IP. The link keeps its identity, but
+    /// nothing learned on the old address (RTT, congestion, bitrate, ACK
+    /// epoch) says anything about the new path, so it is reset here, whether
+    /// or not the shell's socket on `ip` comes up (see
+    /// [`Self::reset_for_reconnect`]).
+    pub fn move_to(&mut self, ip: IpAddr, now: u64) {
+        self.local_ip = ip;
+        self.reset_for_reconnect(now);
     }
 
     /// Reset connection state after the shell replaced this link's socket.

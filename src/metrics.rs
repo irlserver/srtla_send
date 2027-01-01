@@ -23,7 +23,31 @@ use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
 use crate::config::DynamicConfig;
-use crate::stats::SharedStats;
+use crate::stats::{LinkStats, SharedStats};
+
+/// The label set of a link's series: `ip="…"`, plus `name="…"` for an uplink
+/// the host named, so two named uplinks that share an IP stay two series.
+struct LinkLabels<'a>(&'a LinkStats);
+
+impl std::fmt::Display for LinkLabels<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, r#"ip="{}""#, self.0.ip)?;
+        if let Some(name) = &self.0.name {
+            f.write_str(r#",name=""#)?;
+            // Escapes of the Prometheus text format for a label value.
+            for c in name.chars() {
+                match c {
+                    '\\' => f.write_str(r"\\")?,
+                    '"' => f.write_str(r#"\""#)?,
+                    '\n' => f.write_str(r"\n")?,
+                    c => f.write_char(c)?,
+                }
+            }
+            f.write_char('"')?;
+        }
+        Ok(())
+    }
+}
 
 /// Longest a scrape may hold its connection, so a client that connects and
 /// sends nothing cannot keep it open forever.
@@ -51,7 +75,7 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
         } else {
             0
         };
-        writeln!(out, r#"srtla_send_link_up{{ip="{}"}} {up}"#, link.ip).ok();
+        writeln!(out, r#"srtla_send_link_up{{{}}} {up}"#, LinkLabels(link)).ok();
     }
 
     writeln!(out, "# HELP srtla_send_link_rtt_ms smoothed RTT").ok();
@@ -59,8 +83,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_rtt_ms{{ip="{}"}} {}"#,
-            link.ip, link.rtt_ms
+            r#"srtla_send_link_rtt_ms{{{}}} {}"#,
+            LinkLabels(link),
+            link.rtt_ms
         )
         .ok();
     }
@@ -74,8 +99,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_rtt_min_ms{{ip="{}"}} {}"#,
-            link.ip, link.rtt_min_ms
+            r#"srtla_send_link_rtt_min_ms{{{}}} {}"#,
+            LinkLabels(link),
+            link.rtt_min_ms
         )
         .ok();
     }
@@ -89,8 +115,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_rtt_velocity{{ip="{}"}} {}"#,
-            link.ip, link.rtt_velocity
+            r#"srtla_send_link_rtt_velocity{{{}}} {}"#,
+            LinkLabels(link),
+            link.rtt_velocity
         )
         .ok();
     }
@@ -104,8 +131,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_window{{ip="{}"}} {}"#,
-            link.ip, link.window
+            r#"srtla_send_link_window{{{}}} {}"#,
+            LinkLabels(link),
+            link.window
         )
         .ok();
     }
@@ -119,8 +147,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_in_flight{{ip="{}"}} {}"#,
-            link.ip, link.in_flight
+            r#"srtla_send_link_in_flight{{{}}} {}"#,
+            LinkLabels(link),
+            link.in_flight
         )
         .ok();
     }
@@ -130,8 +159,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_nak_total{{ip="{}"}} {}"#,
-            link.ip, link.nak_count
+            r#"srtla_send_link_nak_total{{{}}} {}"#,
+            LinkLabels(link),
+            link.nak_count
         )
         .ok();
     }
@@ -148,8 +178,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_bitrate_bytes_per_second{{ip="{}"}} {}"#,
-            link.ip, link.bitrate_bytes_per_sec
+            r#"srtla_send_link_bitrate_bytes_per_second{{{}}} {}"#,
+            LinkLabels(link),
+            link.bitrate_bytes_per_sec
         )
         .ok();
     }
@@ -163,8 +194,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_quality_multiplier{{ip="{}"}} {}"#,
-            link.ip, link.quality_multiplier
+            r#"srtla_send_link_quality_multiplier{{{}}} {}"#,
+            LinkLabels(link),
+            link.quality_multiplier
         )
         .ok();
     }
@@ -178,8 +210,8 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_stall_gated{{ip="{}"}} {}"#,
-            link.ip,
+            r#"srtla_send_link_stall_gated{{{}}} {}"#,
+            LinkLabels(link),
             if link.stall_gated { 1 } else { 0 }
         )
         .ok();
@@ -198,8 +230,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_data_packets_queued_total{{ip="{}"}} {}"#,
-            link.ip, link.data_packets_queued_total
+            r#"srtla_send_link_data_packets_queued_total{{{}}} {}"#,
+            LinkLabels(link),
+            link.data_packets_queued_total
         )
         .ok();
     }
@@ -218,8 +251,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_srtla_ack_entries_total{{ip="{}"}} {}"#,
-            link.ip, link.srtla_ack_entries_total
+            r#"srtla_send_link_srtla_ack_entries_total{{{}}} {}"#,
+            LinkLabels(link),
+            link.srtla_ack_entries_total
         )
         .ok();
     }
@@ -233,8 +267,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_stall_gate_events{{ip="{}"}} {}"#,
-            link.ip, link.stall_gate_events
+            r#"srtla_send_link_stall_gate_events{{{}}} {}"#,
+            LinkLabels(link),
+            link.stall_gate_events
         )
         .ok();
     }
@@ -249,8 +284,8 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_sole_carrier{{ip="{}"}} {}"#,
-            link.ip,
+            r#"srtla_send_link_sole_carrier{{{}}} {}"#,
+            LinkLabels(link),
             if link.sole_carrier { 1 } else { 0 }
         )
         .ok();
@@ -266,8 +301,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_sole_carrier_elections{{ip="{}"}} {}"#,
-            link.ip, link.sole_carrier_elections
+            r#"srtla_send_link_sole_carrier_elections{{{}}} {}"#,
+            LinkLabels(link),
+            link.sole_carrier_elections
         )
         .ok();
     }
@@ -281,8 +317,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_silence_pulls{{ip="{}"}} {}"#,
-            link.ip, link.silence_pulls
+            r#"srtla_send_link_silence_pulls{{{}}} {}"#,
+            LinkLabels(link),
+            link.silence_pulls
         )
         .ok();
     }
@@ -296,8 +333,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_unacked_pulls{{ip="{}"}} {}"#,
-            link.ip, link.unacked_pulls
+            r#"srtla_send_link_unacked_pulls{{{}}} {}"#,
+            LinkLabels(link),
+            link.unacked_pulls
         )
         .ok();
     }
@@ -312,8 +350,9 @@ pub fn render(stats: &SharedStats, config: &DynamicConfig, cw: &CriticalWindow) 
     for link in &snap.links {
         writeln!(
             out,
-            r#"srtla_send_link_weight{{ip="{}"}} {}"#,
-            link.ip, link.weight
+            r#"srtla_send_link_weight{{{}}} {}"#,
+            LinkLabels(link),
+            link.weight
         )
         .ok();
     }
@@ -544,6 +583,39 @@ mod tests {
         assert!(text.contains("srtla_send_critical_windows_total"));
         assert!(text.contains("srtla_send_critical_clamped_windows_total"));
         assert!(text.contains("srtla_send_mode"));
+    }
+
+    #[tokio::test]
+    async fn a_named_link_gets_a_name_label_and_an_unnamed_one_keeps_its_series() {
+        let conns = crate::test_helpers::create_test_connections(2).await;
+        let names = std::collections::HashMap::from([(conns[0].conn_id, r#"wwan"0\"#.to_string())]);
+        let stats = SharedStats::new();
+        stats.update(
+            &conns,
+            &crate::config::ConfigSnapshot::default(),
+            None,
+            None,
+            Some(&names),
+        );
+
+        let text = render(&stats, &DynamicConfig::new(), &CriticalWindow::new());
+
+        // The series of each link, without its value.
+        let up: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("srtla_send_link_up{"))
+            .map(|l| l.rsplit_once(' ').unwrap().0)
+            .collect();
+        assert_eq!(
+            up,
+            [
+                format!(
+                    r#"srtla_send_link_up{{ip="{}",name="wwan\"0\\"}}"#,
+                    conns[0].local_ip
+                ),
+                format!(r#"srtla_send_link_up{{ip="{}"}}"#, conns[1].local_ip),
+            ]
+        );
     }
 
     #[test]
