@@ -217,7 +217,7 @@ fn rebind_moved(
             "uplink {} moves from {} to {}",
             conn.label, conn.local_ip, ip
         );
-        conn.local_ip = ip;
+        conn.move_to(ip, now);
         io.remote = remote;
         match rebuild_uplink_socket(conn, io, seq_tracker, now) {
             Ok(()) => rebound.push(conn.conn_id),
@@ -822,10 +822,12 @@ mod tests {
         let binder: Arc<dyn UplinkBinder> = Arc::new(crate::net::SourceIpBinder);
         let mut names = vec![None, None];
         names.extend(named(&["127.0.0.1"]));
+        // The named uplink sits on the wildcard address, which binds on every
+        // OS; macOS has no loopback address besides 127.0.0.1.
         reload_named(
             &mut connections,
             &mut conn_io,
-            &[kept[0], kept[1], "127.0.0.2".parse().unwrap()],
+            &[kept[0], kept[1], "0.0.0.0".parse().unwrap()],
             &names,
             &binder,
         );
@@ -927,8 +929,9 @@ mod tests {
         let conn = connections.iter().find(|c| c.local_ip == before).unwrap();
         let (id, generation) = (conn.conn_id, conn_io[&conn.conn_id].socket.generation());
 
-        // The modem re-attached and got another address.
-        let after: IpAddr = "127.0.0.2".parse().unwrap();
+        // The modem re-attached and got another address. The wildcard address
+        // binds on every OS; macOS has no loopback address besides 127.0.0.1.
+        let after: IpAddr = "0.0.0.0".parse().unwrap();
         let rebound = reload_named(
             &mut connections,
             &mut conn_io,
